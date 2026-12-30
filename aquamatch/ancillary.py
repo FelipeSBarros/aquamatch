@@ -15,6 +15,7 @@ import netrc
 import os
 import re
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,6 +32,11 @@ VALID_ON_FAILURE = {"warn", "error"}
 _OCEANDATA_URL = "https://oceandata.sci.gsfc.nasa.gov/getfile/"
 _LOGIN_HOST = "urs.earthdata.nasa.gov"
 _TIMEOUT = 90  # seconds
+_ATTEMPTS = 3
+_REJECTED = (
+    "Earthdata rejected the login: check the credentials, and that the OceanData "
+    "application is authorized in your Earthdata profile"
+)
 _MIN_SIZE = 50 * 1024  # ACOLITE deletes smaller files
 _NETCDF_LOCK = threading.Lock()  # HDF5 is not safe to use from several threads
 _SENSING_START = re.compile(r"_(\d{8}T\d{6})_")
@@ -258,13 +264,40 @@ def _fetch(name: str, path: Path, credentials: tuple[str, str]) -> Optional[str]
 
     The reasons never include the URL or the message of ``requests``: during
     the login they carry temporary codes."""
-    with _EarthdataSession(credentials) as session:
-        # An explicit auth that does nothing: without it requests would look
-        # for the host in the netrc file.
-        r = session.get(_OCEANDATA_URL + name, auth=lambda r: r, timeout=_TIMEOUT)
-    if not r.ok:
-        return f"HTTP {r.status_code}"
-    return _store(r.content, path)
+    reason = None
+    for attempt in range(_ATTEMPTS):
+        if attempt:
+            time.sleep(2**attempt)
+        try:
+            with _EarthdataSession(credentials) as session:
+                # An explicit auth that does nothing: without it requests would
+                # look for the host in the netrc file.
+                r = session.get(
+                    _OCEANDATA_URL + name, auth=lambda r: r, timeout=_TIMEOUT
+                )
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            reason = f"network error ({type(exc).__name__})"
+            continue
+        except requests.RequestException as exc:
+            return f"request failed ({type(exc).__name__})"
+        if r.status_code == 429 or r.status_code >= 500:
+            reason = f"server error (HTTP {r.status_code})"
+            continue
+        if r.status_code in (401, 403):
+            return _REJECTED
+        if r.status_code == 404:
+            return (
+                "not on the server (HTTP 404), expected for recent dates: "
+                "MERRA-2 is published with a delay"
+            )
+        if not r.ok:
+            return f"HTTP {r.status_code}"
+        return _store(r.content, path)
+    return reason
 
 
 def _store(content: bytes, path: Path) -> Optional[str]:

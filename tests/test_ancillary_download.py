@@ -230,3 +230,57 @@ class TestStore:
     def test_folder_that_cannot_be_written(self, nasa, tmp_path):
         (tmp_path / "met").write_text("a file, not a folder")
         assert "write" in _fetch(NAME, tmp_path / "met" / NAME, nasa.LOGIN)
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    """Waits between attempts, without waiting."""
+    seconds = []
+    monkeypatch.setattr("aquamatch.ancillary.time.sleep", seconds.append)
+    return seconds
+
+
+class TestRetries:
+    @pytest.mark.parametrize(
+        "problem", [500, 503, 429, requests.ConnectionError("x"), requests.Timeout("x")]
+    )
+    def test_temporary_problem(self, nasa, tmp_path, waits, problem):
+        nasa.answers[NAME] = [problem, nasa.content]
+        assert _fetch(NAME, tmp_path / NAME, nasa.LOGIN) is None
+        assert nasa.attempts[NAME] == 2 and len(waits) == 1
+
+    def test_gives_up_after_three_attempts(self, nasa, tmp_path, waits):
+        nasa.answers[NAME] = [503]
+        assert "503" in _fetch(NAME, tmp_path / NAME, nasa.LOGIN)
+        assert nasa.attempts[NAME] == 3
+        assert len(waits) == 2 and waits[1] > waits[0]
+
+    @pytest.mark.parametrize(
+        "answer, reason",
+        [
+            (401, "credentials"),
+            (403, "credentials"),
+            (404, "404"),
+            (410, "410"),
+            (HTML, "login page"),
+            (requests.TooManyRedirects("x"), "TooManyRedirects"),
+        ],
+    )
+    def test_permanent_problem_is_not_retried(
+        self, nasa, tmp_path, waits, answer, reason
+    ):
+        nasa.answers[NAME] = [answer]
+        assert reason in _fetch(NAME, tmp_path / NAME, nasa.LOGIN)
+        assert nasa.attempts[NAME] == 1 and waits == []
+
+    def test_rejected_login(self, nasa, tmp_path, waits):
+        reason = _fetch(NAME, tmp_path / NAME, ("the-user", "wrong"))
+        assert "credentials" in reason and "wrong" not in reason
+        assert nasa.attempts[NAME] == 1
+
+    def test_reason_does_not_include_the_message_of_requests(
+        self, nasa, tmp_path, waits
+    ):
+        nasa.answers[NAME] = [requests.ConnectionError(f"/x?code={nasa.OAUTH_CODE}")]
+        reason = _fetch(NAME, tmp_path / NAME, nasa.LOGIN)
+        assert "ConnectionError" in reason and nasa.OAUTH_CODE not in reason
