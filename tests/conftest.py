@@ -26,6 +26,17 @@ def _no_real_s3(monkeypatch):
     monkeypatch.setattr(sentinel_data, "s3", MagicMock(name="s3"))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_http(monkeypatch):
+    """Every ``requests`` call ends in this method: a test that forgets to
+    simulate the server must not reach the network."""
+
+    def send(self, request, **kwargs):
+        raise AssertionError(f"network access in a test: {request.url}")
+
+    monkeypatch.setattr("requests.adapters.HTTPAdapter.send", send)
+
+
 # ---------------------------------------------------------------------------
 # Shared test helpers
 # ---------------------------------------------------------------------------
