@@ -133,7 +133,7 @@ EARTHDATA_u=your_nasa_earthdata_user    # ACOLITE ancillary data (exactly this c
 EARTHDATA_p=your_nasa_earthdata_password
 ```
 
-`EARTHDATA_u` and `EARTHDATA_p` are read by ACOLITE itself, to download the ozone, water vapour and pressure of each scene date ([see "Ancillary data"](#ancillary-data)). A netrc entry for machine `earthdata` or ACOLITE's own `config/credentials.txt` also work.
+`EARTHDATA_u` and `EARTHDATA_p` are used by AquaMatch, and by ACOLITE itself, to download the ozone, water vapour and pressure of each scene date ([see "Ancillary data"](#ancillary-data)). A netrc entry for machine `earthdata` or ACOLITE's own `config/credentials.txt` also work. AquaMatch sends them only to `urs.earthdata.nasa.gov`, over HTTPS, and never logs them.
 
 The `.env` is searched from the folder where you run AquaMatch upwards. The one found from the package folder (AquaMatch's own `.env` in an editable install) only fills in the variables still missing. Variables already set in the shell always win.
 
@@ -483,7 +483,11 @@ data/acolite_output/
 
 #### Ancillary data
 
-With `radcor.ancillary_data: true`, ACOLITE downloads the ozone, water vapour and pressure of each scene date (GMAO MERRA-2), which needs NASA Earthdata credentials. If it cannot get them, ACOLITE goes on with its default values and still ends successfully. AquaMatch therefore checks before the batch that credentials exist, reads from each ACOLITE log the values actually used, and writes them to `scenes_index.csv`:
+With `radcor.ancillary_data: true`, ACOLITE uses the ozone, water vapour and pressure of each scene date (GMAO MERRA-2), downloaded with NASA Earthdata credentials.
+
+With `radcor.ancillary_download: true` (default), AquaMatch downloads those files before the batch, once for all resolutions and only for the scenes still to be processed. They go to the data folder of the ACOLITE installation (`met_dir` in its `config/config.txt`), where ACOLITE looks for them first, so they are kept and reused by any other project. The hours are taken from the scene names, so it works anywhere in the world. When every file is already there, neither the network nor the credentials are needed. A file that cannot be obtained is reported with the reason and the batch goes on: ACOLITE then makes its own attempt. MERRA-2 is published with a delay, so the files of very recent dates may not exist yet. `AcoliteConfig.run()` (a single scene, without batch) does not download; call `aquamatch.ancillary.download_merra2()` first.
+
+If the files are missing, ACOLITE goes on with its default values and still ends successfully. AquaMatch therefore checks before the batch that credentials exist (unless the files are on disk), reads from each ACOLITE log the values actually used, and writes them to `scenes_index.csv`:
 
 | Column | Content |
 |--------|---------|
@@ -491,7 +495,7 @@ With `radcor.ancillary_data: true`, ACOLITE downloads the ozone, water vapour an
 | `ancillary_source` | Dataset read, e.g. `GMAO_MERRA2` (empty when ACOLITE does not log it, e.g. for files it already had) |
 | `uoz`, `uwv`, `pressure` | Values used (cm-atm, g/cm², hPa) |
 
-`radcor.ancillary_on_failure` chooses what to do with a scene that used defaults: `warn` (default) keeps it with a visible warning, and `error` marks it as failed, reprocesses it on the next run and stops before the batch when there are no credentials.
+`radcor.ancillary_on_failure` chooses what to do with a scene that used defaults: `warn` (default) keeps it with a visible warning, and `error` marks it as failed, reprocesses it on the next run and stops before the batch when files are missing and there are no credentials.
 
 Since 0.2.0 only settings keys that exist in ACOLITE are written (e.g. `atmospheric_correction_method`, `dsf_residual_glint_correction`, `dsf_min_tile_cover`, `l2w_mask_negative_rhow`). Older YAML keys that never reached ACOLITE (`dsf_path_reflectance`, `glint_threshold`, `glint_mask_rhos`, `l2w_mask_water_expr`, `output_rhos`, `export_geotiff`, `map_rgb_maxrange`) are accepted with a deprecation warning and ignored, `l2w_mask_negative_rhos` is renamed, and `l2w_export_geotiff: true` becomes `formats: [netcdf, geotiff]`.
 
