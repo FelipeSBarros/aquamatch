@@ -594,6 +594,35 @@ def expected_outputs(
     }
 
 
+# Returned in place of ACOLITE's 0 when it wrote none of the expected products.
+NO_OUTPUT_RETURNCODE = -2
+
+
+def _missing_products(
+    output_dir: Path | str,
+    acolite_cfg: "AcoliteConfig",
+) -> list[str]:
+    """Products the configuration keeps that are not in ``output_dir``.
+
+    Empty when nothing is kept (nothing to check)."""
+    output_dir = Path(output_dir)
+    l2w_enabled = bool(acolite_cfg.l2w.l2w_parameters)
+    fmt = acolite_cfg.output_format
+    required = []
+    if fmt.keep_l1r:
+        required.append("l1r")
+    if fmt.keep_l2r:
+        required.append("l2r")
+    if l2w_enabled and fmt.netcdf:
+        required.append("l2w")
+    if l2w_enabled and fmt.geotiff:
+        required.append("l2w_tif")
+    if not required:
+        return []
+    outputs = expected_outputs(output_dir, acolite_cfg)
+    return [k for k in required if outputs[k] is None]
+
+
 def is_scene_processed(
     output_dir: Path | str,
     acolite_cfg: "AcoliteConfig",
@@ -968,8 +997,25 @@ class AcoliteConfig:
                 f"for {Path(self.io.inputfile).name} (see {log_file})."
             )
 
+        returncode = result.returncode
+        error = None
+        if returncode == 0:
+            missing = _missing_products(output_dir, self)
+            if missing:
+                # ACOLITE exits 0 when it does not recognize the input
+                # (e.g. a .SAFE without MTD_MSIL1C.xml) and writes nothing.
+                returncode = NO_OUTPUT_RETURNCODE
+                error = (
+                    f"ACOLITE exited 0 but wrote no {', '.join(missing)} "
+                    f"for {Path(self.io.inputfile).name} (input not "
+                    f"recognized?{' see ' + str(log_file) if log_file else ''})"
+                )
+                logger.error(error)
+
         return {
-            "returncode": result.returncode,
+            "returncode": returncode,
+            "acolite_returncode": result.returncode,
+            "error": error,
             "log_file": log_file,
             "l2w_file": l2w_files[-1] if l2w_files else None,
             "l2w_not_computed": not_computed,

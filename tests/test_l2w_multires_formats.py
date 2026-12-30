@@ -19,8 +19,10 @@ from aquamatch.acolite_spec import (
     L2WConfig,
     OutputConfig,
     S2Config,
+    NO_OUTPUT_RETURNCODE,
     SCENES_INDEX,
     is_scene_processed,
+    write_scenes_index,
 )
 from aquamatch.l2w_products import (
     InvalidL2WParameterError,
@@ -220,6 +222,41 @@ class TestFormats:
         cfg = _cfg(tmp_path, output_format=OutputConfig(formats=["netcdf", "geotiff"]))
         d = self._scene(tmp_path, ["x_L1R.nc", "x_L2R.nc", "x_L2W.nc"])
         assert not is_scene_processed(d, cfg)
+
+
+# ---------------------------------------------------------------------------
+# ACOLITE exits 0 without writing products
+# ---------------------------------------------------------------------------
+
+
+class TestNoOutputIsError:
+    """ACOLITE returns 0 when it does not recognize the input (e.g. a .SAFE
+    without MTD_MSIL1C.xml); the scene must not be recorded as ok."""
+
+    def _execute(self, tmp_path, files):
+        cfg = _cfg(tmp_path)
+        cfg.io = IOConfig(inputfile=str(tmp_path / _SAFE_NAME), output=str(tmp_path / "out"))
+        out = Path(cfg.io.output)
+        out.mkdir(parents=True)
+        for f in files:
+            (out / f).write_bytes(b"")
+        done = type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        with patch("aquamatch.acolite_spec.subprocess.run", return_value=done):
+            return cfg, cfg._execute(out / "acolite_settings.txt")
+
+    def test_no_products_is_error(self, tmp_path):
+        cfg, r = self._execute(tmp_path, [])
+        assert r["returncode"] == NO_OUTPUT_RETURNCODE
+        assert r["acolite_returncode"] == 0
+        assert "l2w" in r["error"]
+        write_scenes_index(tmp_path, [r], cfg)
+        with open(tmp_path / SCENES_INDEX) as fh:
+            assert next(csv.DictReader(fh))["status"] == "error"
+
+    def test_products_present_is_ok(self, tmp_path):
+        _, r = self._execute(tmp_path, ["x_L1R.nc", "x_L2R.nc", "x_L2W.nc"])
+        assert r["returncode"] == 0
+        assert r["error"] is None
 
 
 # ---------------------------------------------------------------------------
