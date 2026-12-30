@@ -245,6 +245,16 @@ def _missing_merra2(names: Iterable[str], met_dir: Path) -> list[str]:
     return [n for n in names if not _is_valid(_merra2_path(met_dir, n))]
 
 
+def merra2_on_disk(
+    safe_list: "Iterable[str | Path]", acolite_executable: "str | Path | None"
+) -> bool:
+    """True when every MERRA-2 file of the scenes is known, valid and already
+    in the data folder of ACOLITE."""
+    names = merra2_files(safe_list)
+    met_dir = find_met_dir(acolite_executable)
+    return bool(names) and met_dir is not None and not _missing_merra2(names, met_dir)
+
+
 class _EarthdataSession(requests.Session):
     """Gives the credentials to Earthdata Login over HTTPS and to no one else,
     whatever the redirects and the netrc file say."""

@@ -22,6 +22,7 @@ from aquamatch.ancillary import (
     VALID_ON_FAILURE,
     find_earthdata_credentials,
     latest_log,
+    merra2_on_disk,
     parse_ancillary,
 )
 from aquamatch.datacube import append_l2w_to_datacube  # noqa: F401 - public name
@@ -1028,19 +1029,23 @@ class AcoliteConfig:
 
         return self._execute(settings_path)
 
-    def _check_ancillary_credentials(self) -> None:
+    def _check_ancillary_credentials(self, safe_list) -> None:
         """Warn (or fail, with ``ancillary_on_failure="error"``) when the
-        ancillary data are requested and ACOLITE has no Earthdata login."""
+        ancillary data are requested, there is no Earthdata login and some
+        file of the scenes is not already in ACOLITE's data folder."""
         if not self.radcor.ancillary_data:
             return
         source = find_earthdata_credentials(self.acolite_executable)
         if source:
             logger.info(f"Earthdata credentials found in: {source}")
             return
+        if merra2_on_disk(safe_list, self.acolite_executable):
+            logger.info("The MERRA-2 files of every scene are already on disk.")
+            return
         message = (
             "ancillary_data is true but no Earthdata credentials were found: "
-            "ACOLITE will use default ozone, water vapour and pressure unless "
-            "the files are already in its data folder. Set EARTHDATA_u and "
+            "ACOLITE will use default ozone, water vapour and pressure for the "
+            "scenes whose files are not in its data folder. Set EARTHDATA_u and "
             "EARTHDATA_p in the .env, or a netrc entry for machine 'earthdata'."
         )
         if self.radcor.ancillary_on_failure == "error":
@@ -1082,7 +1087,7 @@ class AcoliteConfig:
         self.output_format.validate()
         self.validate_l2w_parameters()
         if safe_list and not dry_run:
-            self._check_ancillary_credentials()
+            self._check_ancillary_credentials(safe_list)
 
         base_output = Path(base_output)
         if self.s2.multi_resolution:
