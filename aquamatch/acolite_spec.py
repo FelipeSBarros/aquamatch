@@ -20,6 +20,7 @@ from typing import Optional
 
 from aquamatch.ancillary import (
     VALID_ON_FAILURE,
+    download_merra2,
     find_earthdata_credentials,
     latest_log,
     merra2_on_disk,
@@ -1052,6 +1053,20 @@ class AcoliteConfig:
             raise ValueError(message)
         logger.warning(message)
 
+    def _prepare_ancillary(self, safe_list) -> None:
+        """Check the credentials and download the MERRA-2 files, once for the
+        whole batch. A file that is not obtained is only warned about: ACOLITE
+        makes its own attempt and ``ancillary_on_failure`` decides."""
+        self._check_ancillary_credentials(safe_list)
+        if self.radcor.ancillary_data and self.radcor.ancillary_download:
+            download_merra2(safe_list, self.acolite_executable)
+
+    def _is_done(self, scene_output: Path) -> bool:
+        """True for a scene that ``skip_existing`` leaves as it is."""
+        return is_scene_processed(
+            scene_output, self
+        ) and not self._ancillary_must_be_redone(scene_output)
+
     def _ancillary_must_be_redone(self, scene_output: Path) -> bool:
         """True for a processed scene that used default ancillary data, when
         the configuration treats that as an error."""
@@ -1081,14 +1096,15 @@ class AcoliteConfig:
         single integer the legacy layout ``{base_output}/{stem}/`` is kept.
         Each result carries ``s2_target_res``, and a ``scenes_index.csv`` is
         written in each resolution's output root.
+
+        With ``radcor.ancillary_download``, the MERRA-2 files of the scenes to
+        process are downloaded first, once for every resolution. :meth:`run`
+        (a single scene) does not download them.
         """
         self.s2.validate()
         self.radcor.validate()
         self.output_format.validate()
         self.validate_l2w_parameters()
-        if safe_list and not dry_run:
-            self._check_ancillary_credentials(safe_list)
-
         base_output = Path(base_output)
         if self.s2.multi_resolution:
             runs = [
@@ -1097,6 +1113,19 @@ class AcoliteConfig:
             ]
         else:
             runs = [(self, base_output)]
+
+        if not dry_run:
+            pending = [
+                safe
+                for safe in safe_list
+                if Path(safe).exists()
+                and not (
+                    skip_existing
+                    and all(c._is_done(out / Path(safe).stem) for c, out in runs)
+                )
+            ]
+            if pending:
+                self._prepare_ancillary(pending)
 
         all_results = []
         for cfg_r, out_r in runs:
@@ -1193,9 +1222,7 @@ class AcoliteConfig:
 
             if skip_existing:
                 image_output_check = base_output / stem
-                if is_scene_processed(
-                    image_output_check, self
-                ) and not self._ancillary_must_be_redone(image_output_check):
+                if self._is_done(image_output_check):
                     logger.info(
                         f"  [{idx}/{total}] Already processed, skipping: {stem}"
                     )

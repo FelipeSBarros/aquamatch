@@ -156,3 +156,70 @@ class TestWithoutCredentials:
     ):
         with pytest.raises(ValueError, match="Earthdata"):
             self._run(acolite, tmp_path, download, scene="scene.SAFE")
+
+
+@pytest.mark.usefixtures("login")
+class TestBatch:
+    def _run(self, cfg, tmp_path, scenes=(SCENE,), **kwargs):
+        safes = [_make_safe(tmp_path / "safe", s) for s in scenes]
+        return cfg.run_batch(safes, tmp_path / "out", **kwargs)
+
+    def test_once_for_every_resolution(self, acolite, nasa, tmp_path):
+        results = self._run(_config(acolite, tmp_path, [10, 20]), tmp_path)
+        assert nasa.attempts == dict.fromkeys(FILES, 1)
+        assert [r["ancillary"]["status"] for r in results] == ["ok", "ok"]
+
+    @pytest.mark.parametrize(
+        "radcor, kwargs",
+        [
+            ({}, {"dry_run": True}),
+            ({}, {"scenes": ()}),
+            ({"ancillary_data": False}, {}),
+            ({"ancillary_download": False}, {}),
+        ],
+    )
+    def test_nothing_to_download(self, acolite, nasa, tmp_path, radcor, kwargs):
+        self._run(_config(acolite, tmp_path, **radcor), tmp_path, **kwargs)
+        assert nasa.requests == []
+
+    def test_only_pending_scenes(self, acolite, nasa, tmp_path):
+        cfg = _config(acolite, tmp_path, ancillary_download=False)
+        self._run(cfg, tmp_path)
+        cfg = _config(acolite, tmp_path)
+        self._run(cfg, tmp_path)
+        assert nasa.requests == []
+        self._run(cfg, tmp_path, scenes=(SCENE, OTHER))
+        assert sorted(nasa.attempts) == merra2_files([OTHER])
+
+    def test_scene_that_is_not_there(self, acolite, nasa, tmp_path):
+        _config(acolite, tmp_path).run_batch([tmp_path / SCENE], tmp_path / "out")
+        assert nasa.requests == []
+
+    def test_pending_in_one_resolution(self, acolite, nasa, tmp_path):
+        cfg = _config(acolite, tmp_path, [10], ancillary_download=False)
+        self._run(cfg, tmp_path)
+        assert (tmp_path / "out" / "res10").is_dir()
+        self._run(_config(acolite, tmp_path, [10, 20]), tmp_path)
+        assert sorted(nasa.attempts) == FILES
+        assert len(acolite.scenes) == 2
+
+    def test_reprocessing_asked_by_the_user(self, acolite, nasa, tmp_path):
+        self._run(_config(acolite, tmp_path, ancillary_download=False), tmp_path)
+        self._run(_config(acolite, tmp_path), tmp_path, skip_existing=False)
+        assert sorted(nasa.attempts) == FILES
+
+    def test_scene_with_defaults_is_recovered(self, acolite, nasa, tmp_path):
+        self._run(_config(acolite, tmp_path, ancillary_download=False), tmp_path)
+        cfg = _config(acolite, tmp_path, ancillary_on_failure="error")
+        (result,) = self._run(cfg, tmp_path)
+        assert result["ancillary"]["status"] == "ok"
+
+    def test_missing_file_does_not_stop_the_batch(
+        self, acolite, nasa, tmp_path, caplog
+    ):
+        nasa.answers[FILES[0]] = [404]
+        results = self._run(
+            _config(acolite, tmp_path), tmp_path, scenes=(SCENE, OTHER)
+        )
+        assert [r["ancillary"]["status"] for r in results] == ["default", "ok"]
+        assert FILES[0] in caplog.text
