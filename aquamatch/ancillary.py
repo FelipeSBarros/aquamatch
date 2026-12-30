@@ -10,13 +10,19 @@ exits 0, so the only evidence is in its log file.
 
 from __future__ import annotations
 
+import logging
 import netrc
 import os
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 VALID_ON_FAILURE = {"warn", "error"}
+
+_SENSING_START = re.compile(r"_(\d{8}T\d{6})_")
 
 _VALUES = re.compile(r"\b(default|current) uoz: (\S+) uwv: (\S+) pressure: (\S+)")
 _FAILED = re.compile(r"Downloading file (\S+) failed")
@@ -129,3 +135,25 @@ def find_earthdata_credentials(
             if {"EARTHDATA_u", "EARTHDATA_p"} <= found:
                 return "ACOLITE config"
     return None
+
+
+def merra2_files(safe_list: "Iterable[str | Path]") -> list[str]:
+    """
+    MERRA-2 files needed by the scenes: unique names, sorted.
+
+    ACOLITE interpolates between the hour of the acquisition and the next one.
+    The SAFE name has the start of the datatake, and the scene can be acquired
+    some minutes later, already in the next hour: three hours are listed.
+    """
+    names = set()
+    for safe in safe_list:
+        name = Path(safe).name
+        match = _SENSING_START.search(name)
+        try:
+            start = datetime.strptime(match[1], "%Y%m%dT%H%M%S")
+        except (TypeError, ValueError):
+            logger.warning(f"No acquisition date in {name}: ancillary data not sought.")
+            continue
+        for h in range(3):
+            names.add(f"GMAO_MERRA2.{start + timedelta(hours=h):%Y%m%dT%H}0000.MET.nc")
+    return sorted(names)
