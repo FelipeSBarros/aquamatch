@@ -106,35 +106,42 @@ def find_earthdata_credentials(
     """
     Where ACOLITE will find Earthdata credentials, or ``None``.
 
+    Only the origin is returned; the values are neither returned nor logged.
+    """
+    return _earthdata_credentials(acolite_executable)[0]
+
+
+def _earthdata_credentials(
+    acolite_executable: "str | Path | None" = None,
+) -> tuple[Optional[str], Optional[tuple[str, str]]]:
+    """
+    ``(origin, (user, password))``, or ``(None, None)``.
+
     Follows ACOLITE's own order: netrc file (``NETRC`` or ``~/.netrc``, machine
     ``earthdata``), environment (``EARTHDATA_u`` / ``EARTHDATA_p``, also from
-    AquaMatch's ``.env``) and ACOLITE's ``config/credentials.txt``. Only their
-    presence is checked; the values are neither returned nor logged.
+    AquaMatch's ``.env``) and ACOLITE's ``config/`` (``config.txt`` wins over
+    ``credentials.txt``).
     """
     netrc_path = Path(os.environ.get("NETRC") or Path.home() / ".netrc")
     try:
-        if netrc.netrc(str(netrc_path)).authenticators("earthdata"):
-            return "netrc"
+        entry = netrc.netrc(str(netrc_path)).authenticators("earthdata")
     except (OSError, netrc.NetrcParseError):
-        pass
+        entry = None
+    if entry and entry[0] and entry[2]:
+        return "netrc", (entry[0].strip('"'), entry[2].strip('"'))
 
-    if os.environ.get("EARTHDATA_u") and os.environ.get("EARTHDATA_p"):
-        return "environment"
+    user, password = os.environ.get("EARTHDATA_u"), os.environ.get("EARTHDATA_p")
+    if user and password:
+        return "environment", (user, password)
 
     if acolite_executable:
-        exe = Path(acolite_executable).expanduser().resolve()
-        for parent in list(exe.parents)[:4]:
-            found = set()
-            for name in ("credentials.txt", "config.txt"):
-                path = parent / "config" / name
-                if path.is_file():
-                    for line in path.read_text(errors="replace").splitlines():
-                        key, _, value = line.partition("=")
-                        if value.strip():
-                            found.add(key.strip())
-            if {"EARTHDATA_u", "EARTHDATA_p"} <= found:
-                return "ACOLITE config"
-    return None
+        for folder in _config_dirs(acolite_executable):
+            config = _read_config(folder / "credentials.txt")
+            config.update(_read_config(folder / "config.txt"))
+            user, password = config.get("EARTHDATA_u"), config.get("EARTHDATA_p")
+            if user and password:
+                return "ACOLITE config", (user, password)
+    return None, None
 
 
 def merra2_files(safe_list: "Iterable[str | Path]") -> list[str]:
