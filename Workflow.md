@@ -41,11 +41,11 @@ flowchart TD
     SCLMASK["SCL water masking<br/>with_scl_polygon()<br/><i>extract water polygon (use_scl=True)</i>"]:::scl
     SCLTIF -.-> SCLMASK
 
-    STEP4["<b>Step 4 — Atmospheric correction</b><br/>run_acolite_pipeline()<br/><i>ACOLITE: DSF, glint correction</i>"]:::step
+    STEP4["<b>Step 4 — Atmospheric correction</b><br/>run_acolite_pipeline()<br/><i>ACOLITE: DSF, glint correction,<br/>validated L2W products, 10/20 m runs</i>"]:::step
     SAFE --> STEP4
     SCLMASK -.->|clip| STEP4
 
-    L2W["L2W .nc products<br/>turbidity, SPM, chl-a, FAI, NDWI…"]:::product
+    L2W["L2W products (.nc and/or .tif)<br/>Rrs, rhow, turbidity, SPM, chl-a, NDCI…<br/>res10/ res20/ + scenes_index.csv"]:::product
     DCUBE["Datacube<br/>Zarr / COG"]:::product
     POLY["water_polygons.gpkg"]:::product
 

@@ -73,9 +73,6 @@ acolite:
     # Path to the ACOLITE executable (acolite.py or the compiled binary)
   acolite_executable: /path/to/acolite/acolite.py
 
-  # low_memory: true reduces RAM usage at the cost of processing speed.
-  # Recommended when processing large tiles on machines with < 16 GB RAM.
-  low_memory: false
 
   continue_on_error: true           # Keep processing remaining scenes on failure
   skip_existing: true               # Skip scenes whose output files already exist;
@@ -89,75 +86,115 @@ acolite:
   # --- Radiometric correction ---
   radcor:
     # Atmospheric correction processor: dsf | exp | tact
+    # (written to ACOLITE as atmospheric_correction_method = dark_spectrum |
+    # exponential; tact also runs the DSF)
     aerosol_correction: dsf
 
-    # DSF path reflectance method: tiled | fixed | percentile
-    dsf_path_reflectance: tiled
-
-    # DSF tile dimensions [rows, cols] in pixels
-    dsf_tile_dimensions: [120, 120]
+    # DSF tile dimensions [rows, cols] in pixels, used when
+    # dsf.dsf_aot_estimate = tiled. Preset = ACOLITE's Sentinel-2 default
+    # (config/defaults/S2*_MSI.txt: 600,600, i.e. 6 km at 10 m and 12 km at
+    # 20 m; the generic defaults.txt value is 100,100). One aerosol optical
+    # thickness (AOT) is estimated per tile from its darkest pixels. Smaller
+    # tiles follow spatial AOT changes more closely, but each estimate rests
+    # on fewer dark pixels and becomes noisier (more so over narrow
+    # reservoirs). Tile size does not reduce memory use.
+    dsf_tile_dimensions: [600, 600]
 
     # Minimum fraction of valid pixels required per DSF tile (0.0–1.0)
+    # (ACOLITE dsf_min_tile_cover)
     dsf_minimum_tile_cover: 0.10
 
-    # Use ECMWF ancillary data for atmospheric parameters (recommended)
+    # Use ancillary data (ozone, water vapour, pressure) from GMAO MERRA-2
     ancillary_data: true
 
     # Fallback values used when ancillary_data is false
+    # (ACOLITE uoz_default, uwv_default, pressure_default)
     uoz: 0.3                        # Ozone column (cm-atm)
     uwv: 1.5                        # Water vapour column (g/cm²)
     pressure: 1013.25               # Sea-level pressure (hPa)
 
-  # --- Sunglint correction ---
+  # --- Residual sun glint correction of the DSF (Vanhellemont, 2019) ---
   glint:
-    glint_correction: true
-    # Glint correction method: none | hedley | vanhellemont2019
-    glint_method: vanhellemont2019
+    glint_correction: true          # ACOLITE dsf_residual_glint_correction
+    # default (SWIR-based estimate) | alternative (uses glint_force_band)
+    glint_method: default
+    glint_mask_rhos_wave: 1600      # Band used to skip glint correction
+    glint_mask_rhos_threshold: 0.05 # rhos above this at that band is not corrected
 
-    glint_threshold: 0.01           # Minimum glint reflectance to correct
-    glint_mask_rhos: true           # Mask pixels above threshold
-    glint_mask_rhos_threshold: 0.15 # Masking threshold (dimensionless)
-
-  # --- L2W water quality products ---
+  # --- L2W water products ---
   l2w:
-    # Parameters to compute. Available: t_nechad, spm_nechad, chl_oc3,
-    # chl_re, aphy_443, fai, ndwi, ndvi, and others supported by ACOLITE.
+    # Every L2W product name below is validated against the
+    # config/parameter_labels.txt of the ACOLITE executable configured above:
+    # an unknown name stops the pipeline before any processing (ACOLITE would
+    # otherwise skip it silently). The list is the set of products available
+    # for Sentinel-2 MSI: DELETE the lines you do not need (each product adds
+    # processing time and disk space). Valid products that ACOLITE cannot
+    # compute for a given scene are reported as "not computed" in the run
+    # summary and in scenes_index.csv.
     l2w_parameters:
-      - t_nechad
-      - spm_nechad
+      # Reflectances (all bands) — inputs for empirical/ML models
+      - Rrs_*                       # remote sensing reflectance (sr-1) = rhow / pi
+      - rhow_*                      # water-leaving reflectance (dimensionless)
+      - rhos_*                      # surface reflectance (copied to L2W)
+      # Turbidity (FNU) and suspended particulate matter (g m-3)
+      - t_nechad                    # TUR_Nechad2009 (Nechad et al., 2009)
+      - TUR_Nechad2016              # Nechad et al. (2016) calibration
+      - t_dogliotti                 # TUR_Dogliotti2015, red/NIR switching
+      - TUR_Novoa2017               # Novoa et al. (2017) switching
+      - spm_nechad                  # SPM_Nechad2010 (Nechad et al., 2010)
+      - SPM_Nechad2016
+      - SPM_Novoa2017
+      - TSS_Jiang2021               # Jiang et al. (2021)
+      # Chlorophyll a, blue-green band ratios (oceanic algorithms)
+      - chl_oc2
       - chl_oc3
-      - chl_re
-      - aphy_443
-      - fai
-      - ndwi
+      - chl_ci                      # colour index (Hu et al., 2012)
+      - chl_ocx
+      # Chlorophyll a, red edge (turbid / eutrophic inland waters)
+      - chl_re_gons                 # Gons et al. (2005)
+      - chl_re_gons740
+      - chl_re_moses3b              # Moses et al. (2009), 3-band
+      - chl_re_moses3b740
+      - chl_re_mishra               # Mishra & Mishra (2012), NDCI-based
+      - chl_re_bramich              # Bramich et al. (2021)
+      # Indices
+      - ndci                        # Normalised Difference Chlorophyll Index (Mishra & Mishra, 2012)
+      - fai                         # Floating Algae Index (Hu, 2009)
+      - afai                        # Alternative FAI
       - ndvi
+      - slh                         # Scattering Line Height
+      - hue_angle                   # Hue angle (van der Woerd & Wernand)
     l2w_mask: true
-    l2w_mask_negative_rhos: true
+    l2w_mask_negative_rhow: true    # Mask pixels with negative rhow (400–900 nm)
     l2w_mask_cirrus: true
     l2w_mask_high_toa: true
     l2w_mask_high_toa_threshold: 0.3
-    # Water expression for masking land. Set null to disable.
-    l2w_mask_water_expr: "rhos_1600 < 0.0215"
-    l2w_mask_wave: 1600
-    l2w_mask_threshold: 0.0215
+    l2w_mask_wave: 1600             # Non-water mask: rhot at this band...
+    l2w_mask_threshold: 0.0215      # ...above this value is masked
     l2w_mask_cirrus_threshold: 0.005
     l2w_mask_smooth: true
     l2w_mask_smooth_sigma: 3
-    
-    output_rhorc: false             # Output Rayleigh-corrected reflectance
-    output_rhos: true               # Output surface reflectance
 
+    output_rhorc: false             # Also write Rayleigh-corrected reflectance (L2R)
+
+  # --- Output files ---
   output_format:
-    export_geotiff: true
-    export_geotiff_coordinates: true
+    # L2W deliverables, one or both:
+    #   netcdf  -> {scene}_L2W.nc (all variables, needed for the datacube)
+    #   geotiff -> {scene}_L2W_{parameter}.tif, one per variable, native UTM
+    #              grid (opens directly in SNAP/QGIS)
+    # With [geotiff] only, ACOLITE deletes the L2W NetCDF after the export.
+    formats: [netcdf]
+    keep_l1r: true                  # false deletes *_L1R.nc after processing
+    keep_l2r: true                  # false deletes *_L2R.nc after processing
+    l2r_export_geotiff: false       # Also export L2R (rhos) as GeoTIFF
+    export_geotiff_coordinates: false   # Add lat/lon GeoTIFFs to the exports
     export_cloud_optimized_geotiff: false
     netcdf_compression: true
     netcdf_compression_level: 4    # 1 (fast) – 9 (small); recommended: 4–6
-    map_rgb: false
-    map_rgb_maxrange: 0.15
+    map_rgb: false                  # RGB PNG quicklooks (rhot and rhos)
     output_xy: false
     output_geometry: true
-    l2w_export_geotiff: false
     copy_datasets: "lon,lat,rhot_*"
 
   scl:
@@ -170,6 +207,12 @@ acolite:
     polygon_datacube_overwrite: false
 
   s2:
+    # Processing resolution in metres: 10 | 20 | 60, or a list such as
+    # [10, 20]. A list runs ACOLITE once per resolution and writes each run
+    # to {io.output}/res{r}/{SAFE}/ (with a scenes_index.csv per resolution);
+    # a single value keeps the flat layout {io.output}/{SAFE}/.
+    # 20 m keeps the red-edge bands (B5–B7) at native resolution (NDCI,
+    # chl_re_*); 10 m resamples them.
     s2_target_res: 10
     merge_tiles: false
     merge_full_tiles: false
@@ -188,6 +231,9 @@ acolite:
     dsf_filter_rhot: false
     dsf_filter_percentile: 50
     dsf_smooth_aot: false
+    # Write the per-pixel AOT at 550 nm (aot_550) to the L2R NetCDF, to map
+    # the tiled aerosol field (diagnostic; needs keep_l2r: true to persist).
+    dsf_write_aot_550: false
     dsf_fixed_aot: null
     dsf_aot_most_common_model: true
     dsf_allow_lut_boundaries: false
@@ -204,8 +250,12 @@ acolite:
     enabled: false
     output_path: data/l2w_datacube.zarr
     variables: null
+    # One datacube per resolution ({stem}_res{r}.zarr) when s2_target_res is
+    # a list. Requires 'netcdf' in output_format.formats.
     target_crs: "EPSG:4326"
-    target_resolution: 0.0001
+    # null = follow s2_target_res (e.g. 20 m ~ 0.00018 deg in EPSG:4326, or
+    # 20 in a projected CRS such as EPSG:32721); a number forces the spacing.
+    target_resolution: null
     overwrite_date: false
     zarr_chunks:
       time: 1

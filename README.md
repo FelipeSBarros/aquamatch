@@ -46,11 +46,11 @@ flowchart TD
     SCLMASK["SCL water masking<br/>with_scl_polygon()<br/><i>extract water polygon (use_scl=True)</i>"]:::scl
     SCLTIF -.-> SCLMASK
 
-    STEP4["<b>Step 4 — Atmospheric correction</b><br/>run_acolite_pipeline()<br/><i>ACOLITE: DSF, glint correction</i>"]:::step
+    STEP4["<b>Step 4 — Atmospheric correction</b><br/>run_acolite_pipeline()<br/><i>ACOLITE: DSF, glint correction,<br/>validated L2W products, 10/20 m runs</i>"]:::step
     SAFE --> STEP4
     SCLMASK -.->|clip| STEP4
 
-    L2W["L2W .nc products<br/>turbidity, SPM, chl-a, FAI, NDWI…"]:::product
+    L2W["L2W products (.nc and/or .tif)<br/>Rrs, rhow, turbidity, SPM, chl-a, NDCI…<br/>res10/ res20/ + scenes_index.csv"]:::product
     DCUBE["Datacube<br/>Zarr / COG"]:::product
     POLY["water_polygons.gpkg"]:::product
 
@@ -429,6 +429,28 @@ result = run_acolite_pipeline(
 ```
 
 > If `tile_config` is omitted, a 0.1° bounding box is derived automatically from `row["latitud"]`/`row["longitud"]`.
+
+#### L2W products, resolutions and output formats
+
+The L2W products are chosen with `l2w.l2w_parameters`. The YAML template lists every product available for Sentinel-2 MSI (reflectances `Rrs_*`, `rhow_*`, `rhos_*`; turbidity/SPM; chlorophyll-a band-ratio and red-edge algorithms; indices such as `ndci`, `fai`, `ndvi`): delete the ones you do not need. Every name is validated against `config/parameter_labels.txt` of the configured ACOLITE installation (or a bundled snapshot when it cannot be found) when the YAML is loaded and before `run_batch`, so a misspelled or unsupported product stops the run with a list of close valid names instead of being silently skipped by ACOLITE. Products that are valid but could not be computed for a scene are read from the ACOLITE log and reported as `l2w_not_computed` in the results and in `scenes_index.csv`.
+
+`s2.s2_target_res` accepts one resolution (10, 20 or 60 m) or a list such as `[10, 20]`. With a list, ACOLITE runs once per resolution and each run writes to `{output}/res{r}/{SAFE}/`; `skip_existing` is checked per resolution, and the datacube step builds one Zarr per resolution (`{stem}_res{r}.zarr`, grid spacing following the resolution unless `datacube.target_resolution` is set). A single integer keeps the flat layout `{output}/{SAFE}/`. Processing at 20 m keeps the red-edge bands (B5–B7) at their native resolution, which is what NDCI and the `chl_re_*` algorithms use.
+
+`output_format.formats` chooses the L2W deliverables: `netcdf` (`*_L2W.nc`, required by the datacube) and/or `geotiff` (one `*_L2W_{parameter}.tif` per variable on the native UTM grid, readable by SNAP and QGIS). With `[geotiff]` only, ACOLITE deletes the L2W NetCDF after the export; `keep_l1r` / `keep_l2r` control the intermediate NetCDFs.
+
+```
+data/acolite_output/
+├── res10/
+│   ├── scenes_index.csv            # scene, date, tile, paths to L2W .nc/.tif, versions
+│   └── S2A_MSIL1C_..._T21HWD_.../
+│       ├── acolite_settings.txt
+│       ├── S2A_MSI_..._L2W.nc
+│       └── S2A_MSI_..._L2W_Rrs_665.tif, ..._L2W_ndci.tif, ...
+└── res20/
+    └── ...
+```
+
+Since 0.1.8 only settings keys that exist in ACOLITE are written (e.g. `atmospheric_correction_method`, `dsf_residual_glint_correction`, `dsf_min_tile_cover`, `l2w_mask_negative_rhow`). Older YAML keys that never reached ACOLITE (`dsf_path_reflectance`, `glint_threshold`, `glint_mask_rhos`, `l2w_mask_water_expr`, `output_rhos`, `export_geotiff`, `map_rgb_maxrange`) are accepted with a deprecation warning and ignored, `l2w_mask_negative_rhos` is renamed, and `l2w_export_geotiff: true` becomes `formats: [netcdf, geotiff]`.
 
 **CLI equivalent:**
 

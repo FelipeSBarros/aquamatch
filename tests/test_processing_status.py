@@ -34,7 +34,7 @@ def _make_cfg(l2w_parameters=None) -> AcoliteConfig:
     """Build a minimal AcoliteConfig with controllable l2w_parameters."""
     l2w = L2WConfig(
         l2w_parameters=(
-            ["t_nechad", "ndwi"] if l2w_parameters is None else l2w_parameters
+            ["t_nechad", "ndvi"] if l2w_parameters is None else l2w_parameters
         )
     )
     return AcoliteConfig(
@@ -152,10 +152,10 @@ class TestExpectedOutputs:
 
     # --- Returns correct keys ---
 
-    def test_return_dict_has_all_three_keys(self, tmp_path):
+    def test_return_dict_has_all_product_keys(self, tmp_path):
         cfg = _make_cfg()
         result = expected_outputs(tmp_path / "scene", cfg)
-        assert set(result.keys()) == {"l1r", "l2r", "l2w"}
+        assert set(result.keys()) == {"l1r", "l2r", "l2w", "l2w_tif"}
 
     # --- Accepts str path as well as Path ---
 
