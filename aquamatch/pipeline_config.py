@@ -25,7 +25,7 @@ VALID_DOWNLOAD_STRATEGIES = {"best", "all", "same_day", "previous", "posterior"}
 # dropped. ``None`` = dropped.
 _DEPRECATED_KEYS: dict[str, dict[str, Optional[str]]] = {
     "acolite": {
-        # Never had an effect; removed in 0.1.8 (no ACOLITE memory saving).
+        # Never had an effect; removed in 0.2.0 (no ACOLITE memory saving).
         "low_memory": None,
     },
     "acolite.radcor": {

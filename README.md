@@ -450,7 +450,7 @@ data/acolite_output/
     └── ...
 ```
 
-Since 0.1.8 only settings keys that exist in ACOLITE are written (e.g. `atmospheric_correction_method`, `dsf_residual_glint_correction`, `dsf_min_tile_cover`, `l2w_mask_negative_rhow`). Older YAML keys that never reached ACOLITE (`dsf_path_reflectance`, `glint_threshold`, `glint_mask_rhos`, `l2w_mask_water_expr`, `output_rhos`, `export_geotiff`, `map_rgb_maxrange`) are accepted with a deprecation warning and ignored, `l2w_mask_negative_rhos` is renamed, and `l2w_export_geotiff: true` becomes `formats: [netcdf, geotiff]`.
+Since 0.2.0 only settings keys that exist in ACOLITE are written (e.g. `atmospheric_correction_method`, `dsf_residual_glint_correction`, `dsf_min_tile_cover`, `l2w_mask_negative_rhow`). Older YAML keys that never reached ACOLITE (`dsf_path_reflectance`, `glint_threshold`, `glint_mask_rhos`, `l2w_mask_water_expr`, `output_rhos`, `export_geotiff`, `map_rgb_maxrange`) are accepted with a deprecation warning and ignored, `l2w_mask_negative_rhos` is renamed, and `l2w_export_geotiff: true` becomes `formats: [netcdf, geotiff]`.
 
 **CLI equivalent:**
 
