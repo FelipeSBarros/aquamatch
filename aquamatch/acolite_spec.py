@@ -119,6 +119,9 @@ class RadCorConfig:
     uoz: float = 0.3
     uwv: float = 1.5
     pressure: float = 1013.25
+    # Get the MERRA-2 files before the batch (run_batch, not run). It is an
+    # AquaMatch option, not an ACOLITE setting.
+    ancillary_download: bool = True
     # When ancillary_data is requested and ACOLITE falls back to its defaults:
     # "warn" keeps the scene, "error" marks it as failed (and reprocesses it
     # on the next run).
