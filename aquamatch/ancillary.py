@@ -157,3 +157,47 @@ def merra2_files(safe_list: "Iterable[str | Path]") -> list[str]:
         for h in range(3):
             names.add(f"GMAO_MERRA2.{start + timedelta(hours=h):%Y%m%dT%H}0000.MET.nc")
     return sorted(names)
+
+
+def _config_dirs(acolite_executable: "str | Path") -> list[Path]:
+    """Folders where the ``config/`` of the ACOLITE installation can be.
+
+    ACOLITE is run by its resolved path, so that one goes first. In the
+    compiled release it is in ``dist/acolite/``, below the root."""
+    exe = Path(acolite_executable).expanduser()
+    return [
+        parent / "config"
+        for start in (exe.resolve(), exe.absolute())
+        for parent in list(start.parents)[:4]
+    ]
+
+
+def _read_config(path: Path) -> dict[str, str]:
+    """``key=value`` file, read with ACOLITE's rules."""
+    if not path.is_file():
+        return {}
+    config = {}
+    for line in path.read_text(errors="replace").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() and key.strip()[0] not in "#;%":
+            config[key.strip()] = value.strip()
+    return config
+
+
+def find_met_dir(acolite_executable: "str | Path | None") -> Optional[Path]:
+    """Folder where ACOLITE keeps its ancillary data (``met_dir`` in its
+    ``config/config.txt``), or ``None`` when it cannot be known."""
+    if not acolite_executable:
+        return None
+    for folder in _config_dirs(acolite_executable):
+        if (folder / "config.txt").is_file():
+            met_dir = _read_config(folder / "config.txt").get("met_dir")
+            if not met_dir:
+                return None
+            return Path(met_dir.replace("$ACDIR", str(folder.parent))).absolute()
+    return None
+
+
+def _merra2_path(met_dir: Path, name: str) -> Path:
+    """Where ACOLITE looks for the file: ``{met_dir}/{YYYY}/{DDD}/{name}``."""
+    return met_dir / f"{datetime.strptime(name.split('.')[1], '%Y%m%dT%H%M%S'):%Y/%j}" / name

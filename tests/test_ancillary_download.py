@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import requests
 
-from aquamatch.ancillary import merra2_files
+from aquamatch.ancillary import _merra2_path, find_met_dir, merra2_files
 
 
 def test_the_suite_cannot_reach_the_network():
@@ -50,3 +52,51 @@ class TestFileNames:
     def test_name_without_a_date_is_skipped_with_a_warning(self, name, caplog):
         assert merra2_files([name]) == []
         assert name in caplog.text
+
+
+def _install(tmp_path, config="met_dir=$ACDIR/data/MET\n") -> Path:
+    """ACOLITE installation; returns its root."""
+    root = tmp_path / "acolite_py_linux"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "config.txt").write_text(config)
+    (root / "acolite").write_text("#!/bin/sh\n")
+    return root
+
+
+class TestMetDir:
+    def test_plain_executable(self, tmp_path):
+        root = _install(tmp_path)
+        assert find_met_dir(root / "acolite") == root / "data" / "MET"
+
+    def test_compiled_release(self, tmp_path):
+        """``acolite`` is a link into ``dist/``, below the real root."""
+        root = _install(tmp_path)
+        (root / "acolite").unlink()
+        real = root / "dist" / "acolite" / "acolite"
+        real.parent.mkdir(parents=True)
+        real.write_text("#!/bin/sh\n")
+        (root / "acolite").symlink_to("./dist/acolite/acolite")
+        assert find_met_dir(root / "acolite") == root / "data" / "MET"
+
+    def test_link_outside_the_installation(self, tmp_path):
+        root = _install(tmp_path)
+        link = tmp_path / "bin" / "acolite"
+        link.parent.mkdir()
+        link.symlink_to(root / "acolite")
+        assert find_met_dir(link) == root / "data" / "MET"
+
+    def test_custom_folder(self, tmp_path):
+        root = _install(
+            tmp_path, f"# met_dir=$ACDIR/no\n;met_dir=no\n met_dir = {tmp_path}/met\n"
+        )
+        assert find_met_dir(root / "acolite") == tmp_path / "met"
+
+    def test_not_found(self, tmp_path):
+        assert find_met_dir(None) is None
+        assert find_met_dir(tmp_path / "absent" / "acolite") is None
+        assert find_met_dir(_install(tmp_path, "met_dir=\n") / "acolite") is None
+
+    def test_a_file_goes_to_the_folder_of_its_own_day(self):
+        first, last = merra2_files([_safe("20231231T224500")])[::2]
+        assert _merra2_path(Path("m"), first) == Path("m/2023/365") / first
+        assert _merra2_path(Path("m"), last) == Path("m/2024/001") / last
