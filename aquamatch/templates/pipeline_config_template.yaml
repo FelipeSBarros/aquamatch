@@ -119,15 +119,22 @@ acolite:
     dsf_minimum_tile_cover: 0.10
 
     # Use ancillary data (ozone, water vapour, pressure) from GMAO MERRA-2.
-    # ACOLITE needs Earthdata credentials to download them: set EARTHDATA_u
-    # and EARTHDATA_p in the .env (exactly this case), or a netrc entry for
+    # Downloading them needs Earthdata credentials: set EARTHDATA_u and
+    # EARTHDATA_p in the .env (exactly this case), or a netrc entry for
     # machine "earthdata". The values used are written to scenes_index.csv.
     ancillary_data: true
+
+    # Download the MERRA-2 files before the batch, to the data folder of the
+    # ACOLITE installation (met_dir in its config/config.txt), where ACOLITE
+    # looks for them first and any other project reuses them. If a file cannot
+    # be obtained, ACOLITE makes its own attempt. false — leave it to ACOLITE.
+    ancillary_download: true
 
     # If ACOLITE cannot get them it silently uses the default values below.
     # warn  — keep the scene and warn (ancillary_status in scenes_index.csv)
     # error — mark the scene as failed and reprocess it on the next run; also
-    #         stops before the batch when there are no Earthdata credentials
+    #         stops before the batch when files are missing and there are no
+    #         Earthdata credentials
     ancillary_on_failure: warn
 
     # Fallback values used when ancillary_data is false

@@ -133,6 +133,7 @@ class AcoliteRadCorSection:
     uoz: float = 0.3
     uwv: float = 1.5
     pressure: float = 1013.25
+    ancillary_download: bool = True
     ancillary_on_failure: str = "warn"
 
 
@@ -550,6 +551,7 @@ class PipelineConfig:
             uoz=a.radcor.uoz,
             uwv=a.radcor.uwv,
             pressure=a.radcor.pressure,
+            ancillary_download=a.radcor.ancillary_download,
             ancillary_on_failure=a.radcor.ancillary_on_failure,
         )
 

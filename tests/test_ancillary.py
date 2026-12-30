@@ -15,7 +15,11 @@ from aquamatch.acolite_spec import (
     IOConfig,
     RadCorConfig,
 )
-from aquamatch.ancillary import find_earthdata_credentials, parse_ancillary
+from aquamatch.ancillary import (
+    _earthdata_credentials,
+    find_earthdata_credentials,
+    parse_ancillary,
+)
 from aquamatch.pipeline_config import PipelineConfig
 
 from .conftest import _make_safe
@@ -123,6 +127,27 @@ class TestCredentials:
         netrc.chmod(0o600)
         monkeypatch.setenv("NETRC", str(netrc))
         assert find_earthdata_credentials(_exe(tmp_path)) == "netrc"
+
+    def test_values_follow_the_order_of_acolite(self, tmp_path, monkeypatch):
+        exe = _exe(tmp_path, "EARTHDATA_u=file\nEARTHDATA_p=p3\n")
+        assert _earthdata_credentials(exe) == ("ACOLITE config", ("file", "p3"))
+        monkeypatch.setenv("EARTHDATA_u", "env")
+        monkeypatch.setenv("EARTHDATA_p", "p2")
+        assert _earthdata_credentials(exe) == ("environment", ("env", "p2"))
+        netrc = tmp_path / "netrc"
+        netrc.write_text('machine earthdata login "net" password "p1"\n')
+        netrc.chmod(0o600)
+        monkeypatch.setenv("NETRC", str(netrc))
+        assert _earthdata_credentials(exe) == ("netrc", ("net", "p1"))
+
+    def test_config_txt_wins_and_comments_are_ignored(self, tmp_path):
+        exe = _exe(tmp_path, "EARTHDATA_u=other\nEARTHDATA_p=secret=1\n")
+        config = exe.parent / "config" / "config.txt"
+        config.write_text("EARTHDATA_u=user\n#EARTHDATA_p=old\n")
+        assert _earthdata_credentials(exe)[1] == ("user", "secret=1")
+
+    def test_no_values(self, tmp_path):
+        assert _earthdata_credentials(_exe(tmp_path)) == (None, None)
 
 
 class TestBatch:

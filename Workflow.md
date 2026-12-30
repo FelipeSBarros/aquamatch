@@ -45,6 +45,9 @@ flowchart TD
     SAFE --> STEP4
     SCLMASK -.->|clip| STEP4
 
+    ANC["MERRA-2 ancillary files<br/>download_merra2()<br/><i>ozone, water vapour, pressure;<br/>kept in the ACOLITE data folder</i>"]:::utility
+    ANC -.-> STEP4
+
     L2W["L2W products (.nc and/or .tif)<br/>Rrs, rhow, turbidity, SPM, chl-a, NDCI…<br/>res10/ res20/ + scenes_index.csv"]:::product
     DCUBE["Datacube<br/>Zarr per tile and resolution"]:::product
     POLY["water_polygons.gpkg"]:::product
