@@ -1,9 +1,20 @@
 import os
 from dataclasses import dataclass
 from typing import Optional
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
-load_dotenv()
+
+def load_env() -> None:
+    """Load the ``.env`` of the working folder (or its parents) and then the
+    one found from the package folder, which only fills in what is missing.
+
+    With an editable install the second is AquaMatch's own ``.env``, not that
+    of the project being run. Variables already set are never replaced."""
+    load_dotenv(find_dotenv(usecwd=True))
+    load_dotenv()
+
+
+load_env()
 
 
 @dataclass

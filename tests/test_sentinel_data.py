@@ -19,6 +19,8 @@ from aquamatch.sentinel_data import (
     _select_scenes,
 )
 
+from .conftest import _write_safe
+
 # ---------------------------------------------------------------------------
 # _temporal_bucket
 # ---------------------------------------------------------------------------
@@ -709,7 +711,9 @@ class TestBuildCatalog:
             build_catalog(csv_file, output_json)
 
         data = json.loads(output_json.read_text())
-        assert data == []
+        assert len(data) == 1
+        assert data[0]["field_date"] == "2025-08-01"
+        assert data[0]["images_found"] == _empty_buckets()
 
     # --- Deduplication ---
 
@@ -1032,8 +1036,7 @@ class TestGetDownloadStatus:
     def test_safe_folder_exists_and_not_empty(self, tmp_path):
         product_id = "S2A_MSIL1C_20250801"
         safe_folder = tmp_path / f"{product_id}.SAFE"
-        safe_folder.mkdir()
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
 
         status = get_download_status(product_id, tmp_path, download_scl=False)
         assert status["safe_exists"] is True
@@ -1044,8 +1047,7 @@ class TestGetDownloadStatus:
         safe_folder = (
             tmp_path / "Sentinel-2" / "MSI" / "L1C" / "2025" / "08" / "01" / f"{product_id}.SAFE"
         )
-        safe_folder.mkdir(parents=True)
-        (safe_folder / "manifest.safe").write_text("x")
+        _write_safe(safe_folder)
 
         status = get_download_status(product_id, tmp_path, download_scl=False)
         assert status["safe_exists"] is True
@@ -1062,8 +1064,7 @@ class TestGetDownloadStatus:
             / "13"
             / f"{product_id}.SAFE"
         )
-        safe_folder.mkdir(parents=True)
-        (safe_folder / "manifest.safe").write_text("x")
+        _write_safe(safe_folder)
 
         status = get_download_status(product_id, tmp_path, download_scl=False)
         assert status["safe_exists"] is True
@@ -1080,8 +1081,7 @@ class TestGetDownloadStatus:
         product_core_id = product_id.split(".")[0]
 
         safe_file = tmp_path / product_id
-        safe_file.mkdir()
-        (safe_file / "dummy.xml").write_text("x")
+        _write_safe(safe_file)
 
         scl_dir = tmp_path / SCL_SUBDIR
         scl_dir.mkdir()
@@ -1094,8 +1094,7 @@ class TestGetDownloadStatus:
     def test_all_downloaded_false_when_scl_missing(self, tmp_path):
         product_id = "S2A_MSIL1C_20250801"
         safe_folder = tmp_path / f"{product_id}.SAFE"
-        safe_folder.mkdir()
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
 
         status = get_download_status(product_id, tmp_path, download_scl=True)
         assert status["safe_exists"] is True
@@ -1105,8 +1104,7 @@ class TestGetDownloadStatus:
     def test_scl_not_found_in_old_flat_location(self, tmp_path):
         product_id = "S2A_MSIL1C_20250801"
         safe_folder = tmp_path / f"{product_id}.SAFE"
-        safe_folder.mkdir()
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
 
         (tmp_path / f"{product_id}_SCL.tif").write_bytes(b"old")
 

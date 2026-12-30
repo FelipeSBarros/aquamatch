@@ -13,8 +13,6 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Optional
 
-from aquamatch.acolite_spec import append_l2w_to_datacube
-
 logger = logging.getLogger(__name__)
 
 VALID_DOWNLOAD_STRATEGIES = {"best", "all", "same_day", "previous", "posterior"}
@@ -135,6 +133,7 @@ class AcoliteRadCorSection:
     uoz: float = 0.3
     uwv: float = 1.5
     pressure: float = 1013.25
+    ancillary_on_failure: str = "warn"
 
 
 @dataclass
@@ -232,9 +231,10 @@ class DatacubeSection:
     enabled: bool = False
     output_path: str = "data/l2w_datacube.zarr"
     variables: Optional[list[str]] = None
-    target_crs: str = "EPSG:4326"
-    # None = follow s2_target_res (metres for a projected CRS, ~metres in
-    # degrees for EPSG:4326); a number forces that grid spacing.
+    # None = native UTM grid of each tile, without resampling.
+    target_crs: Optional[str] = None
+    # None = pixel size of the scenes (converted to degrees for a geographic
+    # target_crs); a number forces that grid spacing.
     target_resolution: Optional[float] = None
     overwrite_date: bool = False
     zarr_chunks: dict = field(default_factory=lambda: {"time": 1, "y": 512, "x": 512})
@@ -256,6 +256,15 @@ class AcoliteSection:
     dsf: AcoliteDsfSection = field(default_factory=AcoliteDsfSection)
     reproject: AcoliteReprojectSection = field(default_factory=AcoliteReprojectSection)
     datacube: DatacubeSection = field(default_factory=DatacubeSection)
+
+
+@dataclass
+class AuditSection:
+    enabled: bool = False
+    output_dir: str = "data/audit"
+    # None = sentinel.time_delta (no scene was searched beyond it)
+    max_delta_days: Optional[int] = None
+    verify_checksum: bool = False
 
 
 @dataclass
@@ -346,6 +355,7 @@ class PipelineConfig:
     download: DownloadSection = field(default_factory=DownloadSection)
     acolite: AcoliteSection = field(default_factory=AcoliteSection)
     tiles: TilesSection = field(default_factory=TilesSection)
+    audit: AuditSection = field(default_factory=AuditSection)
 
     @classmethod
     def generate(cls, output_path: Path | str) -> Path:
@@ -393,6 +403,9 @@ class PipelineConfig:
         _check_keys(insitu_raw, InsituSection, context="insitu")
         _check_keys(sentinel_raw, SentinelSection, context="sentinel")
         _check_keys(download_raw, DownloadSection, context="download")
+
+        audit_raw = raw.get("audit") or {}
+        _check_keys(audit_raw, AuditSection, context="audit")
 
         _ACOLITE_SUBSECTIONS = {
             "io",
@@ -470,13 +483,16 @@ class PipelineConfig:
         if acolite.enabled:
             # Fail early on L2W names ACOLITE would silently skip.
             from aquamatch.l2w_products import validate_l2w_parameters
-            from aquamatch.acolite_spec import OutputConfig, S2Config
+            from aquamatch.acolite_spec import OutputConfig, RadCorConfig, S2Config
 
             validate_l2w_parameters(
                 acolite.l2w.l2w_parameters, acolite.acolite_executable
             )
             OutputConfig(formats=list(acolite.output_format.formats)).validate()
             S2Config(s2_target_res=acolite.s2.s2_target_res).validate()
+            RadCorConfig(
+                ancillary_on_failure=acolite.radcor.ancillary_on_failure
+            ).validate()
             if acolite.datacube.enabled and "netcdf" not in acolite.output_format.formats:
                 raise ValueError(
                     "acolite.datacube.enabled requires 'netcdf' in "
@@ -492,7 +508,14 @@ class PipelineConfig:
             download=DownloadSection(**download_raw),
             acolite=acolite,
             tiles=tiles,
+            audit=AuditSection(**audit_raw),
         )
+
+    def to_dict(self) -> dict:
+        """Configuration as a dict that :meth:`from_yaml` can read back."""
+        raw = asdict(self)
+        raw["tiles"] = raw["tiles"]["entries"]
+        return raw
 
     def to_acolite_config(self):
         """Convert the acolite section to an ``AcoliteConfig`` instance."""
@@ -527,6 +550,7 @@ class PipelineConfig:
             uoz=a.radcor.uoz,
             uwv=a.radcor.uwv,
             pressure=a.radcor.pressure,
+            ancillary_on_failure=a.radcor.ancillary_on_failure,
         )
 
         glint = GlintConfig(
@@ -710,6 +734,14 @@ class PipelineConfig:
                     logger.error(f"  Download step failed: {exc}")
                     summary["download"] = {"status": "error", "error": str(exc)}
 
+        if not self.audit.enabled:
+            summary["audit"] = {"status": "skipped"}
+        elif dry_run:
+            summary["audit"] = {"status": "dry_run"}
+        else:
+            logger.info("[Step 3b] Audit of catalog and downloads")
+            summary["audit"] = self._run_audit()
+
         if not self.acolite.enabled:
             logger.info("[Step 4/5] ACOLITE — SKIPPED (enabled: false)")
             summary["acolite"] = {"status": "skipped"}
@@ -816,6 +848,107 @@ class PipelineConfig:
         )
         return {"status": "ok"}
 
+    def _run_audit(self) -> dict:
+        """Write the availability and integrity reports to ``audit.output_dir``
+        together with the configuration and the versions that produced them.
+
+        A report that fails is recorded and does not stop the pipeline."""
+        import json
+        import platform
+        from datetime import datetime, timezone
+
+        import yaml
+
+        from aquamatch.acolite_spec import _acolite_version, _aquamatch_version
+
+        out = Path(self.audit.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        result: dict[str, Any] = {"status": "ok", "output_dir": str(out)}
+        for name, report in (
+            ("availability", self._audit_availability),
+            ("downloads", self._audit_downloads),
+        ):
+            try:
+                result[name] = report(out)
+            except Exception as exc:
+                logger.error(f"  Audit '{name}' failed: {exc}")
+                result[name] = {"status": "error", "error": str(exc)}
+                result["status"] = "error"
+
+        (out / "run_config.yaml").write_text(
+            yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True)
+        )
+        info = {
+            "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "campaign_name": self.campaign_name,
+            "aquamatch_version": _aquamatch_version(),
+            "acolite_version": _acolite_version(self.acolite.acolite_executable),
+            "python_version": platform.python_version(),
+            "audit": result,
+        }
+        (out / "run_info.json").write_text(json.dumps(info, indent=2))
+        logger.info(f"  Audit reports written: {out}")
+        return result
+
+    def _audit_availability(self, out: Path) -> dict:
+        from aquamatch.utils import analyze_temporal_opportunity
+
+        max_delta = self.audit.max_delta_days
+        df = analyze_temporal_opportunity(
+            self.sentinel.catalog_json,
+            out / "temporal_opportunity.png",
+            max_delta_days=self.sentinel.time_delta if max_delta is None else max_delta,
+        )
+        df.to_csv(out / "temporal_opportunity.csv", index=False)
+        last = df.iloc[-1]
+        return {
+            "status": "ok",
+            "n_dates": int(last["n_dates"]),
+            "max_delta_days": int(last["delta_days"]),
+            "availability": float(last["availability"]),
+        }
+
+    def _audit_downloads(self, out: Path) -> dict:
+        """Integrity of every cataloged scene. ``selected`` marks those that
+        ``download.strategy`` asks for: only they are expected on disk."""
+        import json
+
+        from aquamatch.sentinel_data import _select_scenes
+        from aquamatch.utils import audit_downloads
+
+        d = self.download
+        df = audit_downloads(
+            d.catalog_json,
+            d.output_dir,
+            download_scl=d.download_scl,
+            verify_checksum=self.audit.verify_checksum,
+        )
+        selected = {
+            (entry["field_date"], img["id"])
+            for entry in json.loads(Path(d.catalog_json).read_text())
+            for img in _select_scenes(
+                entry["images_found"], d.strategy, d.max_per_date, d.max_cloud_cover
+            )
+        }
+        df["selected"] = [
+            key in selected for key in zip(df["field_date"], df["scene_id"])
+        ]
+        df.to_csv(out / "downloads_audit.csv", index=False)
+
+        scenes = df[df["selected"]].drop_duplicates("scene_id")
+        incomplete = scenes[~scenes["safe_exists"].astype(bool)]
+        if len(incomplete):
+            logger.warning(
+                f"  {len(incomplete)}/{len(scenes)} selected scene(s) missing or "
+                f"incomplete: {', '.join(incomplete['scene_id'])}"
+            )
+        return {
+            "status": "ok",
+            "n_selected": len(scenes),
+            "n_selected_incomplete": len(incomplete),
+            "n_selected_without_scl": int(scenes["scl_issue"].notna().sum()),
+        }
+
     def _run_acolite(self) -> dict:
         safe_dir = Path(self.acolite.io.safe_dir)
         scl_dir = Path(self.acolite.io.scl_dir)
@@ -884,47 +1017,46 @@ class PipelineConfig:
             scl_kwargs=self.to_scl_kwargs(),
         )
 
-    def _datacube_jobs(self) -> list[tuple[int, Path, Path]]:
-        """``(resolution, l2w_root, zarr_path)`` for each datacube to build.
-
-        A list ``s2_target_res`` gives one datacube per resolution, named
-        ``{stem}_res{r}.zarr`` and fed from ``{io.output}/res{r}``; a single
-        integer keeps the legacy single datacube fed from ``{io.output}``.
-        """
+    def _datacube_jobs(self) -> list[tuple[int, Path]]:
+        """``(resolution, l2w_root)`` for each resolution processed. A list
+        ``s2_target_res`` reads ``{io.output}/res{r}``; an integer reads
+        ``{io.output}``."""
         output_dir = Path(self.acolite.io.output)
-        dc_path = Path(self.acolite.datacube.output_path)
         res = self.acolite.s2.s2_target_res
         if isinstance(res, (list, tuple)):
-            return [
-                (
-                    int(r),
-                    output_dir / f"res{int(r)}",
-                    dc_path.with_name(f"{dc_path.stem}_res{int(r)}{dc_path.suffix}"),
-                )
-                for r in res
-            ]
-        return [(int(res), output_dir, dc_path)]
+            return [(int(r), output_dir / f"res{int(r)}") for r in res]
+        return [(int(res), output_dir)]
+
+    def _datacube_path(self, tile: Optional[str], res: int) -> Path:
+        """``{stem}_{tile}_res{r}.zarr``: one datacube per tile and resolution."""
+        base = Path(self.acolite.datacube.output_path)
+        parts = [base.stem, tile, f"res{res}"]
+        return base.with_name("_".join(p for p in parts if p) + base.suffix)
 
     @staticmethod
-    def _derived_resolution(target_crs: str, resolution_m: int) -> float:
-        """Grid spacing for the datacube when ``target_resolution`` is None."""
-        try:
-            from pyproj import CRS
+    def _failed_scenes(l2w_root: Path) -> set[str]:
+        """Scenes that ``scenes_index.csv`` marks as failed."""
+        import csv
 
-            if CRS.from_user_input(target_crs).is_geographic:
-                return resolution_m / 111_320.0  # metres -> degrees (equator)
-        except Exception:
-            if str(target_crs).upper() in ("EPSG:4326", "WGS84", "OGC:CRS84"):
-                return resolution_m / 111_320.0
-        return float(resolution_m)
+        from aquamatch.acolite_spec import SCENES_INDEX
+
+        index = l2w_root / SCENES_INDEX
+        if not index.is_file():
+            return set()
+        with index.open(newline="") as f:
+            return {
+                row["scene"] for row in csv.DictReader(f) if row["status"] == "error"
+            }
 
     def _run_l2w_datacube(self) -> dict:
+        from aquamatch.datacube import add_scene
+        from aquamatch.scenes import _tile_from_scene_id
+
         dc = self.acolite.datacube
-        variables = dc.variables
         jobs = self._datacube_jobs()
         per_res = {}
 
-        for res, l2w_root, output_path in jobs:
+        for res, l2w_root in jobs:
             l2w_files = sorted(l2w_root.rglob("*_L2W.nc"))
             if not l2w_files:
                 logger.warning(
@@ -937,54 +1069,49 @@ class PipelineConfig:
                 }
                 continue
 
-            target_resolution = (
-                dc.target_resolution
-                if dc.target_resolution is not None
-                else self._derived_resolution(dc.target_crs, res)
-            )
-            logger.info(
-                f"  Building L2W datacube ({res} m) from {len(l2w_files)} files "
-                f"→ {output_path} [grid {target_resolution} in {dc.target_crs}]"
-            )
-            if variables:
-                logger.info(f"  Requested variables: {variables}")
-
-            stats = {"n_processed": 0, "n_skipped": 0, "n_error": 0}
+            logger.info(f"  Building L2W datacubes ({res} m), {len(l2w_files)} files")
+            failed = self._failed_scenes(l2w_root)
+            count = {"added": 0, "replaced": 0, "skipped": 0}
+            n_error = n_excluded = 0
+            output_paths = set()
             for l2w_nc in l2w_files:
+                if l2w_nc.parent.name in failed:
+                    logger.warning(
+                        f"  Left out (error in scenes_index.csv): {l2w_nc.name}"
+                    )
+                    n_excluded += 1
+                    continue
+                output_path = self._datacube_path(_tile_from_scene_id(l2w_nc.stem), res)
                 try:
-                    if variables:
-                        import xarray as xr
-
-                        with xr.open_dataset(l2w_nc) as ds:
-                            missing = [v for v in variables if v not in ds.data_vars]
-                        if missing:
-                            logger.warning(
-                                f"  {l2w_nc.name}: requested variable(s) not found "
-                                f"and will be skipped: {missing}"
-                            )
-
-                    append_l2w_to_datacube(
-                        l2w_nc=l2w_nc,
-                        datacube_path=output_path,
+                    status = add_scene(
+                        l2w_nc,
+                        output_path,
                         target_crs=dc.target_crs,
-                        target_resolution=target_resolution,
-                        variables=variables,
+                        target_resolution=dc.target_resolution,
+                        variables=dc.variables,
                         zarr_chunks=dc.zarr_chunks,
                         overwrite_date=dc.overwrite_date,
                     )
-                    stats["n_processed"] += 1
-                    logger.info(f"  Appended: {l2w_nc.name}")
-
+                    count[status] += 1
+                    output_paths.add(str(output_path))
                 except Exception as exc:
-                    logger.error(f"  Error appending {l2w_nc.name}: {exc}")
-                    stats["n_error"] += 1
+                    logger.error(f"  Error adding {l2w_nc.name}: {exc}")
+                    n_error += 1
 
+            per_res[res] = {
+                "status": "ok",
+                "output_paths": sorted(output_paths),
+                "n_processed": count["added"] + count["replaced"],
+                "n_replaced": count["replaced"],
+                "n_skipped": count["skipped"],
+                "n_excluded": n_excluded,
+                "n_error": n_error,
+            }
             logger.info(
-                f"  L2W datacube ({res} m) complete — "
-                f"processed: {stats['n_processed']}, "
-                f"errors: {stats['n_error']}"
+                f"  L2W datacubes ({res} m) complete — added: {count['added']}, "
+                f"replaced: {count['replaced']}, already there: {count['skipped']}, "
+                f"left out: {n_excluded}, errors: {n_error}"
             )
-            per_res[res] = {"status": "ok", "output_path": str(output_path), **stats}
 
         if len(jobs) == 1:
             return per_res[jobs[0][0]]
@@ -999,6 +1126,7 @@ _KNOWN_TOP_LEVEL = {
     "download",
     "acolite",
     "tiles",
+    "audit",
 }
 
 

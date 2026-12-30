@@ -17,6 +17,9 @@ from typing import Optional
 
 import pandas as pd
 
+from aquamatch.scenes import _tile_from_scene_id
+from aquamatch.scenes import get_download_status as _get_download_status
+
 logger = logging.getLogger(__name__)
 
 
@@ -80,62 +83,6 @@ def _iter_bucketed_images(images_found: dict | list):
             yield bucket, img
 
 
-# Mirrors aquamatch.sentinel_data.get_download_status()/get_scl_path().
-# Duplicated (not imported) because sentinel_data.py performs a real
-# network call and requires credentials at *module import time*
-# (build_clients() at module scope) — importing it here would make a
-# pure local filesystem check require network access. Keep in sync with
-# the source of truth in sentinel_data.py if that logic changes.
-_SCL_SUBDIR = "scl"
-
-
-def _get_download_status(product_id: str, output_dir: Path, download_scl: bool) -> dict:
-    """
-    Local filesystem download status for a single scene.
-
-    Parameters
-    ----------
-    product_id:
-        Scene identifier (with or without ``.SAFE`` extension).
-    output_dir:
-        Root download directory.
-    download_scl:
-        Whether an SCL file is expected alongside the SAFE product.
-
-    Returns
-    -------
-    dict
-        ``{"safe_exists": bool, "scl_exists": bool | None,
-        "all_downloaded": bool}``. ``scl_exists`` is ``None`` when
-        ``download_scl`` is ``False``.
-    """
-    product_core_id = product_id.split(".")[0]
-
-    # SAFE folders are downloaded nested under the S3 key's full prefix
-    # (e.g. Sentinel-2/MSI/{L1C|L1C_N0500}/{YYYY}/{MM}/{DD}/{scene}.SAFE),
-    # and the baseline segment (L1C vs L1C_N0500) isn't reliably derivable
-    # from the catalog's href — so search by name instead of reconstructing
-    # the path. Mirrors the pattern already used in acolite_spec.py for the
-    # same "find .SAFE folders regardless of nesting" problem.
-    safe_matches = list(Path(output_dir).rglob(f"{product_core_id}.SAFE"))
-    safe_exists = any(
-        m.is_file() or (m.is_dir() and any(m.iterdir())) for m in safe_matches
-    )
-
-    scl_exists = None
-    if download_scl:
-        scl_path = Path(output_dir) / _SCL_SUBDIR / f"{product_core_id}_SCL.tif"
-        scl_exists = scl_path.exists()
-
-    all_downloaded = (safe_exists and scl_exists) if download_scl else safe_exists
-
-    return {
-        "safe_exists": safe_exists,
-        "scl_exists": scl_exists,
-        "all_downloaded": all_downloaded,
-    }
-
-
 def _best_image_within_tolerance(images: list[dict], max_delta: int) -> Optional[dict]:
     """
     Select the best image within ``max_delta`` days.
@@ -184,13 +131,26 @@ def _compute_metrics_for_tolerance(catalog_entries: list[dict], max_delta: int) 
     -------
     dict
         Keys: ``delta_days``, ``n_dates``, ``n_available``, ``availability``,
-        ``opportunity_cost``, ``mean_cloud_cover``, ``median_cloud_cover``.
+        ``opportunity_cost``, ``mean_cloud_cover``, ``median_cloud_cover``,
+        ``n_date_tiles``, ``availability_date_tile`` (the last two are
+        ``None`` when the catalog does not record the tiles searched).
     """
     n_dates = len(catalog_entries)
     selected_images: list[dict] = []
+    n_date_tiles = n_date_tiles_available = 0
 
     for entry in catalog_entries:
         images = _flatten_images(entry.get("images_found", []))
+        tiles = {loc.get("s2_tile") for loc in entry.get("locations", [])} - {None}
+        n_date_tiles += len(tiles)
+        n_date_tiles_available += len(
+            tiles
+            & {
+                _tile_from_scene_id(img["id"])
+                for img in images
+                if img.get("delta_days", float("inf")) <= max_delta
+            }
+        )
         best = _best_image_within_tolerance(images, max_delta)
         if best is not None:
             selected_images.append(best)
@@ -223,6 +183,12 @@ def _compute_metrics_for_tolerance(catalog_entries: list[dict], max_delta: int) 
         "opportunity_cost": round(opportunity_cost * 100, 2),
         "mean_cloud_cover": round(mean_cc, 2) if mean_cc is not None else None,
         "median_cloud_cover": round(median_cc, 2) if median_cc is not None else None,
+        "n_date_tiles": n_date_tiles or None,
+        "availability_date_tile": (
+            round(n_date_tiles_available / n_date_tiles * 100, 2)
+            if n_date_tiles
+            else None
+        ),
     }
 
 
@@ -330,6 +296,11 @@ def analyze_temporal_opportunity(
       with no valid image under that tolerance).
     * **Mean and median cloud cover** of the best image selected per date.
 
+    * **Availability per date and tile** — percentage of the (field date,
+      tile) pairs searched that have a valid image. A date with stations in
+      two tiles counts as available as soon as one of them has a scene, so
+      this is the stricter figure when campaigns span several tiles.
+
     The best image for each date is selected by minimum ``delta_days``,
     breaking ties by minimum ``cloud_cover``.
 
@@ -360,8 +331,8 @@ def analyze_temporal_opportunity(
     pandas.DataFrame or None
         DataFrame with columns ``delta_days``, ``n_dates``,
         ``n_available``, ``availability``, ``opportunity_cost``,
-        ``mean_cloud_cover``, ``median_cloud_cover`` — one row per
-        tolerance value.  ``None`` when ``return_dataframe=False``.
+        ``mean_cloud_cover``, ``median_cloud_cover``, ``n_date_tiles``,
+        ``availability_date_tile`` — one row per tolerance value.  ``None`` when ``return_dataframe=False``.
 
     Raises
     ------
@@ -404,6 +375,13 @@ def analyze_temporal_opportunity(
 
     if not catalog_data:
         raise ValueError(f"Catalog is empty: {catalog_json}")
+
+    if any("locations" not in entry for entry in catalog_data):
+        logger.warning(
+            f"{catalog_json} was built by AquaMatch <= 0.2.0, which left out the "
+            "field dates without scenes: availability is overestimated. Rebuild "
+            "the catalog before using these figures."
+        )
 
     logger.info(
         f"Analyzing temporal opportunity cost for {len(catalog_data)} field dates "
@@ -502,6 +480,7 @@ def audit_downloads(
     catalog_json: Path | str,
     output_dir: Path | str,
     download_scl: bool = True,
+    verify_checksum: bool = False,
 ) -> pd.DataFrame:
     """
     Audit which cataloged Sentinel-2 scenes are actually present on disk.
@@ -523,6 +502,10 @@ def audit_downloads(
         Whether SCL files are expected alongside SAFE products. Defaults
         to ``True``. When ``False``, ``scl_exists`` is ``None`` for
         every row.
+    verify_checksum:
+        Also compare each SAFE file with the checksum of its manifest
+        (reads every file, so it is slow). Defaults to ``False``: only the
+        presence and size of the files are checked.
 
     Returns
     -------
@@ -533,9 +516,14 @@ def audit_downloads(
         * ``scene_id`` (str) — Sentinel-2 scene identifier.
         * ``delta_days`` (int) — days from the field date.
         * ``cloud_cover`` (float) — scene cloud cover percentage.
-        * ``safe_exists`` (bool) — SAFE folder present on disk.
+        * ``safe_exists`` (bool) — SAFE folder present and complete
+          according to its ``manifest.safe``.
+        * ``safe_issue`` (str or None) — ``"missing"``, ``"empty"`` or
+          ``"incomplete"`` when ``safe_exists`` is ``False``.
         * ``scl_exists`` (bool or None) — SCL file present
           (``None`` when ``download_scl=False``).
+        * ``scl_issue`` (str or None) — ``"missing"`` (not downloaded) or
+          ``"unavailable"`` (the catalog has no SCL for the scene).
         * ``all_downloaded`` (bool) — both SAFE and SCL (if required)
           present.
         * ``bucket`` (str or None) — ``"same_day"``, ``"previous"``,
@@ -582,7 +570,12 @@ def audit_downloads(
 
         for bucket, img in _iter_bucketed_images(images_found):
             scene_id = img.get("id")
-            status = _get_download_status(scene_id, output_dir, download_scl)
+            status = _get_download_status(
+                scene_id, output_dir, download_scl, verify_checksum
+            )
+            scl_issue = None
+            if status["scl_exists"] is False:
+                scl_issue = "missing" if img.get("l2a_scl") else "unavailable"
             rows.append(
                 {
                     "field_date": field_date,
@@ -590,7 +583,9 @@ def audit_downloads(
                     "delta_days": img.get("delta_days"),
                     "cloud_cover": img.get("cloud_cover"),
                     "safe_exists": status["safe_exists"],
+                    "safe_issue": status["safe_issue"],
                     "scl_exists": status["scl_exists"],
+                    "scl_issue": scl_issue,
                     "all_downloaded": status["all_downloaded"],
                     "bucket": bucket,
                 }
@@ -604,7 +599,9 @@ def audit_downloads(
             "delta_days",
             "cloud_cover",
             "safe_exists",
+            "safe_issue",
             "scl_exists",
+            "scl_issue",
             "all_downloaded",
             "bucket",
         ],
@@ -850,8 +847,37 @@ def extract_l2w_pixel_values(
         ds.close()
 
 
+def _datacube_paths(datacube_path) -> list[Path]:
+    """One path or a list of them, as a list of existing paths."""
+    if isinstance(datacube_path, (str, Path)):
+        datacube_path = [datacube_path]
+    paths = [Path(p) for p in datacube_path]
+    if not paths:
+        raise FileNotFoundError("No datacube given (empty list).")
+    for path in paths:
+        if not path.exists():
+            raise FileNotFoundError(f"Datacube not found: {path}")
+    return paths
+
+
+def _single_pass_layers(cube) -> list:
+    """Split the time steps of a datacube in ``(positions, dates)`` groups
+    without repeated dates, leaving out the interrupted steps."""
+    import numpy as np
+
+    dates = pd.DatetimeIndex(cube["time"].values).normalize()
+    steps = np.arange(len(dates))
+    if "scene" in cube.coords or "scene" in cube.variables:
+        complete = np.array([bool(str(s)) for s in cube["scene"].values], dtype=bool)
+        if not complete.all():
+            logger.warning(f"{int((~complete).sum())} incomplete time step(s) ignored.")
+        steps = steps[complete]
+    rank = pd.Series(dates[steps]).groupby(dates[steps]).cumcount().to_numpy()
+    return [(steps[rank == k], dates[steps[rank == k]]) for k in np.unique(rank)]
+
+
 def extract_datacube_pixel_values(
-    datacube_path: Path | str,
+    datacube_path: "Path | str | list[Path | str]",
     stations: pd.DataFrame,
     variables: Optional[list[str]] = None,
     window_size: int = 3,
@@ -859,24 +885,28 @@ def extract_datacube_pixel_values(
     lon_col: str = "longitud",
     date_col: str = "date",
     time_tolerance_days: int = 0,
-    datacube_crs: str = "EPSG:4326",
+    datacube_crs: Optional[str] = None,
+    tile_col: str = "s2_tile",
 ) -> pd.DataFrame:
     """
     Extract mean pixel values from a multi-date L2W Zarr datacube, matched
     per station to its own sampling date.
 
     This is the multi-scene counterpart to :func:`extract_l2w_pixel_values`:
-    instead of reading one L2W NetCDF for every station regardless of date,
-    it reads a Zarr datacube built by
-    :func:`~aquamatch.acolite_spec.append_l2w_to_datacube` (with a real
-    ``time`` dimension) and, for every row of ``stations``, selects the
-    pixel window at *that row's own* matched time step. Rows sharing the
-    same matched date reuse a single load of that date's 2-D slice.
+    for every row of ``stations`` it reads the pixel window at *that row's
+    own* matched time step, from the datacubes built by
+    :func:`~aquamatch.datacube.append_l2w_to_datacube` (one per tile).
+
+    When several time steps match a row (tiles that overlap, or two passes on
+    one day), the closest in time is used, and among equals the one with most
+    valid pixels.
 
     Parameters
     ----------
     datacube_path:
-        Path to the Zarr datacube (e.g. ``data/data_cube/l2w_datacube.zarr``).
+        Path to a Zarr datacube, or a list with those of several tiles at
+        the same resolution, e.g.
+        ``sorted(Path("data").glob("l2w_datacube_*_res20.zarr"))``.
     stations:
         DataFrame with one row per station/date, containing at least
         ``lat_col``, ``lon_col``, and ``date_col``. Returned unmodified
@@ -899,12 +929,13 @@ def extract_datacube_pixel_values(
         exact calendar-date match. Ties (equal distance to two time steps)
         break toward the earlier occurrence.
     datacube_crs:
-        CRS of the datacube's ``x``/``y`` coordinates. Defaults to
-        ``"EPSG:4326"``, matching :func:`~aquamatch.acolite_spec.append_l2w_to_datacube`'s
-        own default. Pass the actual ``target_crs`` used when building the
-        cube if it differs — this is not auto-detected from the store's
-        grid-mapping metadata, which can be misleading (e.g. named
-        ``transverse_mercator`` even after reprojection to EPSG:4326).
+        CRS of the ``x``/``y`` coordinates. ``None`` (default) reads it from
+        the datacube; for those of AquaMatch <= 0.2.0, which did not declare
+        it reliably, it means ``"EPSG:4326"``.
+    tile_col:
+        Column with the Sentinel-2 tile of each station. When present, a
+        station only takes values from the datacube of its tile. Ignored for
+        stations without a tile, or if the column does not exist.
 
     Returns
     -------
@@ -954,9 +985,7 @@ def extract_datacube_pixel_values(
             f"Original error: {exc}"
         ) from exc
 
-    datacube_path = Path(datacube_path)
-    if not datacube_path.exists():
-        raise FileNotFoundError(f"Datacube not found: {datacube_path}")
+    paths = _datacube_paths(datacube_path)
 
     if window_size < 1 or window_size % 2 == 0:
         raise ValueError(
@@ -970,15 +999,29 @@ def extract_datacube_pixel_values(
         if col not in stations.columns:
             raise ValueError(f"Column '{col}' not found in stations columns.")
 
-    ds = xr.open_zarr(datacube_path, consolidated=False)
+    cubes = [xr.open_zarr(p, consolidated=False, chunks=None) for p in paths]
     try:
-        data_vars = [
-            v for v in ds.data_vars if {"time", "y", "x"} <= set(ds[v].dims)
+        resolutions = {
+            c.attrs["resolution"] for c in cubes if "resolution" in c.attrs
+        }
+        if len(resolutions) > 1:
+            raise ValueError(
+                f"The datacubes have different resolution: {sorted(resolutions)}. "
+                "Extract each resolution separately."
+            )
+
+        found = [
+            v
+            for c in cubes
+            for v in c.data_vars
+            if {"time", "y", "x"} <= set(c[v].dims)
         ]
+        data_vars = list(dict.fromkeys(found))
         if variables is not None:
             data_vars = [v for v in variables if v in data_vars]
+        names = ", ".join(p.name for p in paths)
         if not data_vars:
-            raise ValueError(f"No exportable variables found in {datacube_path.name}.")
+            raise ValueError(f"No exportable variables found in {names}.")
 
         out = stations.copy()
 
@@ -993,95 +1036,117 @@ def extract_datacube_pixel_values(
             )
             return out
 
-        n_rows = ds.sizes["y"]
-        n_cols = ds.sizes["x"]
-        x_coords = ds["x"].values
-        y_coords = ds["y"].values
-        minx, maxx = float(x_coords.min()), float(x_coords.max())
-        miny, maxy = float(y_coords.min()), float(y_coords.max())
-
-        cube_times = pd.DatetimeIndex(ds["time"].values).normalize()
-        if len(cube_times) == 0:
-            raise ValueError(f"Datacube at {datacube_path} has no time steps.")
-
-        logger.info(
-            f"Extracting {len(data_vars)} variable(s) for {len(out)} station(s) "
-            f"from {datacube_path.name} (CRS={datacube_crs}, grid={n_rows}x{n_cols}, "
-            f"{len(cube_times)} time step(s), window_size={window_size}, "
-            f"time_tolerance_days={time_tolerance_days})."
-        )
-
-        # --- Spatial matching ---
         lons = out[lon_col].to_numpy(dtype="float64")
         lats = out[lat_col].to_numpy(dtype="float64")
-        xs_native, ys_native = rasterio.warp.transform(
-            "EPSG:4326", datacube_crs, lons.tolist(), lats.tolist()
-        )
-        xs_native = np.asarray(xs_native)
-        ys_native = np.asarray(ys_native)
+        dates = pd.to_datetime(out[date_col], errors="coerce").dt.normalize()
+        tiles = no_tile = None
+        if tile_col in out:
+            tiles = out[tile_col].astype(str).to_numpy()
+            no_tile = out[tile_col].isna().to_numpy()
 
-        spatial_in_bounds = (
-            (xs_native >= minx)
-            & (xs_native <= maxx)
-            & (ys_native >= miny)
-            & (ys_native <= maxy)
-        )
+        n, half = len(out), window_size // 2
+        means = {v: np.full(n, np.nan) for v in data_vars}
+        n_valid = {v: np.zeros(n, dtype="int64") for v in data_vars}
+        in_bounds = np.zeros(n, dtype=bool)
+        time_delta_days = np.full(n, np.nan)
+        best: list = [None] * n  # (in bounds, -days, valid pixels) kept so far
 
-        col_pos = pd.Index(x_coords).get_indexer(xs_native, method="nearest")
-        row_pos = pd.Index(y_coords).get_indexer(ys_native, method="nearest")
+        for path, cube in zip(paths, cubes):
+            layers = _single_pass_layers(cube)
+            if not layers:
+                raise ValueError(f"Datacube at {path} has no time steps.")
+            crs = datacube_crs
+            if crs is None:
+                new_format = "aquamatch_datacube" in cube.attrs
+                crs = cube["spatial_ref"].attrs["crs_wkt"] if new_format else "EPSG:4326"
 
-        # --- Temporal matching: each row gets its own matched time index ---
-        station_dates = pd.to_datetime(out[date_col], errors="coerce").dt.normalize()
-        time_idx = np.full(len(out), -1, dtype="int64")
-        time_delta_days = np.full(len(out), np.nan, dtype="float64")
-        for i, sdate in enumerate(station_dates):
-            if pd.isna(sdate):
-                continue
-            deltas = np.abs((cube_times - sdate).days.to_numpy())
-            best = int(np.argmin(deltas))
-            if deltas[best] <= time_tolerance_days:
-                time_idx[i] = best
-                time_delta_days[i] = float(deltas[best])
-
-        in_bounds = spatial_in_bounds & (time_idx >= 0)
-        n_no_time_match = int(((time_idx < 0)).sum())
-        if n_no_time_match:
             logger.info(
-                f"{n_no_time_match}/{len(out)} station(s) have no datacube date "
-                f"within {time_tolerance_days} day(s) — will get NaN mean(s) and "
-                "in_bounds=False."
+                f"Extracting {len(data_vars)} variable(s) for {n} station(s) from "
+                f"{path.name} (grid={cube.sizes['y']}x{cube.sizes['x']}, "
+                f"{cube.sizes['time']} time step(s), window_size={window_size}, "
+                f"time_tolerance_days={time_tolerance_days})."
             )
 
-        half = window_size // 2
+            xs, ys = (
+                np.asarray(c)
+                for c in rasterio.warp.transform(
+                    "EPSG:4326", crs, lons.tolist(), lats.tolist()
+                )
+            )
+            x_coords, y_coords = cube["x"].values, cube["y"].values
+            inside = (
+                (xs >= x_coords.min())
+                & (xs <= x_coords.max())
+                & (ys >= y_coords.min())
+                & (ys <= y_coords.max())
+            )
+            if tiles is not None and cube.attrs.get("tile"):
+                inside &= no_tile | (tiles == cube.attrs["tile"])
+            col_pos = pd.Index(x_coords).get_indexer(xs, method="nearest")
+            row_pos = pd.Index(y_coords).get_indexer(ys, method="nearest")
+
+            for steps, step_dates in layers:
+                for i, date in enumerate(dates):
+                    if pd.isna(date):
+                        continue
+                    deltas = np.abs((step_dates - date).days.to_numpy())
+                    nearest = int(np.argmin(deltas))
+                    delta = float(deltas[nearest])
+                    if delta > time_tolerance_days:
+                        continue
+                    hit = bool(inside[i])
+                    values = {}
+                    if hit:
+                        r, c = int(row_pos[i]), int(col_pos[i])
+                        r0, c0 = max(0, r - half), max(0, c - half)
+                        for var in data_vars:
+                            if var not in cube:
+                                continue
+                            window = (
+                                cube[var]
+                                .isel(
+                                    time=steps[nearest],
+                                    y=slice(r0, r + half + 1),
+                                    x=slice(c0, c + half + 1),
+                                )
+                                .transpose("y", "x")
+                                .values
+                            )
+                            mean, valid = _windowed_nanmean(
+                                window, [r - r0], [c - c0], half, *window.shape
+                            )
+                            values[var] = (mean[0], valid[0])
+                    score = (hit, -delta, sum(v for _, v in values.values()))
+                    if best[i] is not None and score <= best[i]:
+                        continue
+                    best[i] = score
+                    in_bounds[i] = hit
+                    time_delta_days[i] = delta
+                    for var in data_vars:
+                        means[var][i], n_valid[var][i] = values.get(var, (np.nan, 0))
+
+        n_no_match = int((~in_bounds).sum())
+        if n_no_match:
+            logger.info(
+                f"{n_no_match}/{n} station(s) have no datacube date within "
+                f"{time_tolerance_days} day(s) or fall outside the datacubes — will "
+                "get NaN mean(s) and in_bounds=False."
+            )
 
         for var in data_vars:
-            means = np.full(len(out), np.nan, dtype="float64")
-            n_valid = np.zeros(len(out), dtype="int64")
-
-            matched_times = sorted(set(time_idx[in_bounds].tolist()))
-            for t in matched_times:
-                mask = in_bounds & (time_idx == t)
-                values = ds[var].isel(time=t).transpose("y", "x").values
-                sub_means, sub_valid = _windowed_nanmean(
-                    values, row_pos[mask], col_pos[mask], half, n_rows, n_cols
-                )
-                means[mask] = sub_means
-                n_valid[mask] = sub_valid
-
-            out[f"{var}_mean"] = means
-            out[f"{var}_n_valid_px"] = n_valid
-
+            out[f"{var}_mean"] = means[var]
+            out[f"{var}_n_valid_px"] = n_valid[var]
         out["in_bounds"] = in_bounds
         out["matched_time_delta_days"] = time_delta_days
-
         return out
     finally:
-        ds.close()
+        for cube in cubes:
+            cube.close()
 
 
 def plot_satellite_vs_insitu(
     campaigns_csv: Path | str,
-    datacube_path: Path | str,
+    datacube_path: "Path | str | list[Path | str]",
     output_figure: Path | str,
     satellite_var: str = "chl_oc3",
     insitu_parametro: str = "Clorofila_a_(lab)",
@@ -1094,7 +1159,7 @@ def plot_satellite_vs_insitu(
     date_col: str = "date",
     value_col: str = "organized_value",
     parametro_col: str = "parametro",
-    datacube_crs: str = "EPSG:4326",
+    datacube_crs: Optional[str] = None,
 ) -> Optional[tuple[pd.DataFrame, dict]]:
     """
     Join satellite-extracted pixel values against in-situ measurements and
@@ -1116,7 +1181,8 @@ def plot_satellite_vs_insitu(
     campaigns_csv:
         Path to the long/tidy in-situ measurements CSV.
     datacube_path:
-        Path to the L2W Zarr datacube (see :func:`extract_datacube_pixel_values`).
+        Path to the L2W Zarr datacube, or a list with those of several tiles
+        (see :func:`extract_datacube_pixel_values`).
     output_figure:
         Destination path for the PNG figure. Parent directories are
         created automatically.
@@ -1186,13 +1252,11 @@ def plot_satellite_vs_insitu(
     import numpy as np
 
     campaigns_csv = Path(campaigns_csv)
-    datacube_path = Path(datacube_path)
     output_figure = Path(output_figure)
 
     if not campaigns_csv.exists():
         raise FileNotFoundError(f"Campaigns CSV not found: {campaigns_csv}")
-    if not datacube_path.exists():
-        raise FileNotFoundError(f"Datacube not found: {datacube_path}")
+    _datacube_paths(datacube_path)  # fail before reading the campaigns
 
     df = pd.read_csv(campaigns_csv)
     required_cols = {parametro_col, value_col, lat_col, lon_col, date_col}

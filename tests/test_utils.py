@@ -40,6 +40,8 @@ from aquamatch.utils import (
     plot_satellite_vs_insitu,
 )
 
+from .conftest import _write_safe
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -173,6 +175,8 @@ class TestComputeMetricsForTolerance:
             "opportunity_cost",
             "mean_cloud_cover",
             "median_cloud_cover",
+            "n_date_tiles",
+            "availability_date_tile",
         }
         assert set(result.keys()) == expected_keys
 
@@ -473,15 +477,14 @@ class TestIterBucketedImages:
 class TestGetDownloadStatus:
     def test_safe_exists_true_for_populated_folder(self, tmp_path):
         safe_folder = tmp_path / "SCENE1.SAFE"
-        safe_folder.mkdir()
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
         status = _get_download_status("SCENE1", tmp_path, download_scl=False)
         assert status["safe_exists"] is True
 
-    def test_safe_exists_true_for_dot_safe_file(self, tmp_path):
+    def test_safe_exists_false_for_dot_safe_file(self, tmp_path):
         (tmp_path / "SCENE1.SAFE").write_text("x")
         status = _get_download_status("SCENE1", tmp_path, download_scl=False)
-        assert status["safe_exists"] is True
+        assert status["safe_exists"] is False
 
     def test_safe_exists_false_when_folder_empty(self, tmp_path):
         (tmp_path / "SCENE1.SAFE").mkdir()
@@ -496,8 +499,7 @@ class TestGetDownloadStatus:
         safe_folder = (
             tmp_path / "Sentinel-2" / "MSI" / "L1C" / "2025" / "08" / "01" / "SCENE1.SAFE"
         )
-        safe_folder.mkdir(parents=True)
-        (safe_folder / "manifest.safe").write_text("x")
+        _write_safe(safe_folder)
         status = _get_download_status("SCENE1", tmp_path, download_scl=False)
         assert status["safe_exists"] is True
 
@@ -512,8 +514,7 @@ class TestGetDownloadStatus:
             / "13"
             / "SCENE1.SAFE"
         )
-        safe_folder.mkdir(parents=True)
-        (safe_folder / "manifest.safe").write_text("x")
+        _write_safe(safe_folder)
         status = _get_download_status("SCENE1", tmp_path, download_scl=False)
         assert status["safe_exists"] is True
 
@@ -521,8 +522,7 @@ class TestGetDownloadStatus:
         safe_folder = (
             tmp_path / "Sentinel-2" / "MSI" / "L1C" / "2025" / "08" / "01" / "SCENE1.SAFE"
         )
-        safe_folder.mkdir(parents=True)
-        (safe_folder / "manifest.safe").write_text("x")
+        _write_safe(safe_folder)
         status = _get_download_status("SCENE1.SAFE", tmp_path, download_scl=False)
         assert status["safe_exists"] is True
 
@@ -551,8 +551,7 @@ class TestGetDownloadStatus:
 
     def test_all_downloaded_requires_both_when_download_scl_true(self, tmp_path):
         safe_folder = tmp_path / "SCENE1.SAFE"
-        safe_folder.mkdir()
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
         status = _get_download_status("SCENE1", tmp_path, download_scl=True)
         assert status["all_downloaded"] is False
 
@@ -564,8 +563,7 @@ class TestGetDownloadStatus:
 
     def test_all_downloaded_ignores_scl_when_download_scl_false(self, tmp_path):
         safe_folder = tmp_path / "SCENE1.SAFE"
-        safe_folder.mkdir()
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
         status = _get_download_status("SCENE1", tmp_path, download_scl=False)
         assert status["all_downloaded"] is True
 
@@ -579,8 +577,7 @@ class TestAuditDownloads:
     def _touch_safe(self, output_dir: Path, scene_id: str) -> None:
         core_id = scene_id.split(".")[0]
         safe_folder = output_dir / f"{core_id}.SAFE"
-        safe_folder.mkdir(parents=True, exist_ok=True)
-        (safe_folder / "dummy.xml").write_text("x")
+        _write_safe(safe_folder)
 
     def _touch_scl(self, output_dir: Path, scene_id: str) -> None:
         scl_dir = output_dir / "scl"
@@ -600,7 +597,9 @@ class TestAuditDownloads:
             "delta_days",
             "cloud_cover",
             "safe_exists",
+            "safe_issue",
             "scl_exists",
+            "scl_issue",
             "all_downloaded",
             "bucket",
         }
@@ -753,7 +752,9 @@ class TestAuditDownloads:
             "delta_days",
             "cloud_cover",
             "safe_exists",
+            "safe_issue",
             "scl_exists",
+            "scl_issue",
             "all_downloaded",
             "bucket",
         }

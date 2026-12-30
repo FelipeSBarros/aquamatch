@@ -29,7 +29,7 @@ flowchart TD
     STEP3["<b>Step 3 — Download imagery</b><br/>run_sentinel_pipeline(mode='download')<br/><i>SAFE products + SCL assets via S3</i>"]:::step
     SAFE["*.SAFE folders"]:::artifact
     SCLTIF["scl/*.tif"]:::artifact
-    AUDIT["audit_downloads()<br/><i>SAFE/SCL completeness report</i>"]:::utility
+    AUDIT["audit_downloads()<br/><i>SAFE integrity (manifest) and SCL report</i>"]:::utility
 
     CATALOG --> STEP3
     DATASPACE --> STEP3
@@ -46,7 +46,7 @@ flowchart TD
     SCLMASK -.->|clip| STEP4
 
     L2W["L2W products (.nc and/or .tif)<br/>Rrs, rhow, turbidity, SPM, chl-a, NDCI…<br/>res10/ res20/ + scenes_index.csv"]:::product
-    DCUBE["Datacube<br/>Zarr / COG"]:::product
+    DCUBE["Datacube<br/>Zarr per tile and resolution"]:::product
     POLY["water_polygons.gpkg"]:::product
 
     STEP4 --> L2W
@@ -66,7 +66,7 @@ flowchart TD
         direction LR
         GEN["--generate<br/><i>write YAML template</i>"]:::config
         STEP5["<b>Step 5 — Pipeline config</b><br/><i>YAML-driven, one file per campaign</i>"]:::config
-        RUN["--run<br/><i>execute Steps 1–4</i>"]:::config
+        RUN["--run<br/><i>execute Steps 1–4,<br/>optional audit reports</i>"]:::config
         GEN --> STEP5 --> RUN
     end
 
@@ -86,4 +86,4 @@ flowchart TD
 ```
 
 **Color coding**: teal for the five pipeline steps, gray/neutral for data artifacts and external inputs, purple for the SCL/datacube/water-quality-product components, amber for the YAML orchestration layer, and blue for the analysis/validation utilities (`analyze_temporal_opportunity`, `audit_downloads`, `extract_l2w_pixel_values`, `extract_datacube_pixel_values`, `plot_satellite_vs_insitu`).
-**Dashed arrows**: mark optional or indirect relationships — a pipeline output feeding one of the utilities above, the SCL polygon clip path (only when `use_scl=True`), and the Step 5 orchestration edges back to Steps 1–4 (since the YAML config drives the others rather than receiving data from them).
+**Dashed arrows**: mark optional or indirect relationships — a pipeline output feeding one of the utilities above, the SCL polygon clip path (only when `use_scl=True`), and the Step 5 orchestration edges back to Steps 1–4 (since the YAML config drives the others rather than receiving data from them). With `audit.enabled: true` in the YAML, `analyze_temporal_opportunity()` and `audit_downloads()` run after Step 3 and their reports are saved with the configuration and versions used.

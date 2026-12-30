@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from aquamatch.acolite_spec import AcoliteConfig, IOConfig
 
 # Prevent the module-level Client.open() network call in sentinel_data.py
@@ -13,6 +15,15 @@ _pystac_patch = patch(
     return_value=MagicMock(),
 )
 _pystac_patch.start()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_s3(monkeypatch):
+    """The module-level S3 resource points to the real Dataspace bucket: a
+    test that forgets to inject a fake one must not reach the network."""
+    import aquamatch.sentinel_data as sentinel_data
+
+    monkeypatch.setattr(sentinel_data, "s3", MagicMock(name="s3"))
 
 
 # ---------------------------------------------------------------------------
@@ -79,3 +90,33 @@ def _fake_s3_with_bucket():
     fake_s3 = MagicMock(name="fake_s3")
     fake_s3.Bucket.return_value = fake_bucket
     return fake_s3, fake_bucket
+
+
+def _write_safe(folder: Path, files: "dict[str, bytes] | None" = None) -> Path:
+    """Write a complete .SAFE folder: the files plus a manifest.safe that
+    declares their sizes and SHA3-256 checksums, as in the CDSE products."""
+    files = files or {"MTD_MSIL1C.xml": b"<root/>", "GRANULE/B02.jp2": b"pixels"}
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    (folder / "manifest.safe").write_bytes(_manifest_bytes(files))
+    return folder
+
+
+def _manifest_bytes(files: "dict[str, bytes]") -> bytes:
+    import hashlib
+
+    objects = "".join(
+        f'<dataObject ID="o{i}"><byteStream mimeType="x" size="{len(content)}">'
+        f'<fileLocation href="./{name}" locatorType="URL"/>'
+        f'<checksum checksumName="SHA3-256">{hashlib.sha3_256(content).hexdigest()}'
+        "</checksum></byteStream></dataObject>"
+        for i, (name, content) in enumerate(files.items())
+    )
+    return (
+        '<?xml version="1.0"?><xfdu:XFDU xmlns:xfdu="urn:ccsds:schema:xfdu:1">'
+        f"<dataObjectSection>{objects}</dataObjectSection></xfdu:XFDU>"
+    ).encode()

@@ -24,6 +24,7 @@ from aquamatch.acolite_spec import (
     is_scene_processed,
     write_scenes_index,
 )
+from aquamatch.datacube import derived_resolution
 from aquamatch.l2w_products import (
     InvalidL2WParameterError,
     find_parameter_labels,
@@ -429,11 +430,13 @@ class TestPipelineYaml:
         jobs = cfg._datacube_jobs()
         assert [j[0] for j in jobs] == [10, 20]
         assert jobs[1][1] == Path("data/acolite_output/res20")
-        assert jobs[1][2] == Path("data/l2w_datacube_res20.zarr")
+        assert cfg._datacube_path("21HVD", 20) == Path(
+            "data/l2w_datacube_21HVD_res20.zarr"
+        )
 
     def test_derived_datacube_resolution(self):
-        assert PipelineConfig._derived_resolution("EPSG:32721", 20) == 20.0
-        deg = PipelineConfig._derived_resolution("EPSG:4326", 20)
+        assert derived_resolution("EPSG:32721", 20) == 20.0
+        deg = derived_resolution("EPSG:4326", 20)
         assert 0.00017 < deg < 0.00019
 
     def test_template_products_all_valid(self, tmp_path):

@@ -136,7 +136,8 @@ class TestBuildCatalogTileFilter:
             build_catalog(csv, output_json)
 
         data = json.loads(output_json.read_text())
-        assert len(data) == 0
+        assert len(data) == 1  # the field date stays, without scenes
+        assert _all_images(data) == []
 
     def test_mixed_tiles_only_matching_kept(self, tmp_path):
         csv = _make_unique_csv(tmp_path, s2_tile="21HUD")

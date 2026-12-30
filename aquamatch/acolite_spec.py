@@ -18,6 +18,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from aquamatch.ancillary import (
+    VALID_ON_FAILURE,
+    find_earthdata_credentials,
+    latest_log,
+    parse_ancillary,
+)
+from aquamatch.datacube import append_l2w_to_datacube  # noqa: F401 - public name
 from aquamatch.scl_water import build_water_polygon_datacube
 
 logger = logging.getLogger(__name__)
@@ -112,6 +119,17 @@ class RadCorConfig:
     uoz: float = 0.3
     uwv: float = 1.5
     pressure: float = 1013.25
+    # When ancillary_data is requested and ACOLITE falls back to its defaults:
+    # "warn" keeps the scene, "error" marks it as failed (and reprocesses it
+    # on the next run).
+    ancillary_on_failure: str = "warn"
+
+    def validate(self) -> None:
+        if self.ancillary_on_failure not in VALID_ON_FAILURE:
+            raise ValueError(
+                f"ancillary_on_failure must be one of {sorted(VALID_ON_FAILURE)}, "
+                f"got {self.ancillary_on_failure!r}."
+            )
 
 
 @dataclass
@@ -348,123 +366,6 @@ class ReprojectConfig:
                 )
 
 
-def _parse_date_from_l2w(l2w_nc: Path) -> "pd.Timestamp":
-    import re
-    import pandas as pd
-
-    match = re.search(r"_(\d{8})_", l2w_nc.name)
-    if match:
-        return pd.Timestamp(match.group(1))
-
-    match = re.search(r"_(\d{4})_(\d{2})_(\d{2})_\d{2}_\d{2}_\d{2}_", l2w_nc.name)
-    if match:
-        year, month, day = match.group(1), match.group(2), match.group(3)
-        return pd.Timestamp(f"{year}-{month}-{day}")
-
-    raise ValueError(f"Could not parse acquisition date from filename '{l2w_nc.name}'.")
-
-
-def append_l2w_to_datacube(
-    l2w_nc,
-    datacube_path,
-    target_crs="EPSG:4326",
-    target_resolution=0.0001,
-    variables=None,
-    zarr_chunks=None,
-    overwrite_date=False,
-):
-    try:
-        import xarray as xr
-        import rioxarray
-        import zarr
-        import numpy as np
-        import pandas as pd
-    except ImportError as e:
-        raise ImportError(f"Requires xarray, rioxarray, and zarr.\n{e}") from e
-
-    l2w_nc = Path(l2w_nc)
-    datacube_path = Path(datacube_path)
-
-    if not l2w_nc.exists():
-        raise FileNotFoundError(f"L2W NetCDF not found: {l2w_nc}")
-
-    GRID_MAPPING_NAMES = {
-        "transverse_mercator",
-        "polar_stereographic",
-        "lambert_conformal_conic",
-        "spatial_ref",
-        "crs",
-        "grid_mapping",
-    }
-
-    date = _parse_date_from_l2w(l2w_nc)
-    logger.info(f"Appending scene dated {date.date()} from {l2w_nc.name}")
-
-    ds = xr.open_dataset(l2w_nc, decode_coords="all")
-    data_vars = [
-        v for v in ds.data_vars if v not in GRID_MAPPING_NAMES and ds[v].ndim >= 2
-    ]
-    if variables is not None:
-        data_vars = [v for v in variables if v in data_vars]
-    if not data_vars:
-        raise ValueError(f"No exportable variables found in {l2w_nc.name}.")
-
-    ds = ds[data_vars]
-    reprojected = {}
-    for var in data_vars:
-        da = ds[var]
-        x_dim = next((d for d in da.dims if d in ("x", "lon", "longitude")), None)
-        y_dim = next((d for d in da.dims if d in ("y", "lat", "latitude")), None)
-        if x_dim is None or y_dim is None:
-            continue
-        da = da.rio.set_spatial_dims(x_dim=x_dim, y_dim=y_dim)
-        if da.rio.crs is None:
-            continue
-        reprojected[var] = da.rio.reproject(target_crs, resolution=target_resolution)
-
-    if not reprojected:
-        raise ValueError(f"No variables could be reprojected from {l2w_nc.name}.")
-
-    scene_ds = xr.Dataset(reprojected)
-    rename_map = {}
-    for dim in scene_ds.dims:
-        if dim in ("lon", "longitude"):
-            rename_map[dim] = "x"
-        elif dim in ("lat", "latitude"):
-            rename_map[dim] = "y"
-    if rename_map:
-        scene_ds = scene_ds.rename(rename_map)
-
-    scene_ds = scene_ds.expand_dims(dim={"time": [date.to_datetime64()]})
-    scene_ds = scene_ds.astype(np.float32)
-    chunks = zarr_chunks or {"time": 1, "y": 512, "x": 512}
-    scene_ds = scene_ds.chunk(chunks)
-
-    # rioxarray's reproject() can leave '_FillValue' in both .attrs (written
-    # for GDAL/CF nodata compatibility) and .encoding (carried over from
-    # decoding the source NetCDF). xarray's zarr writer refuses to silently
-    # reconcile the two, so drop the stale encoding/attrs here.
-    for var in scene_ds.data_vars:
-        scene_ds[var].attrs.pop("_FillValue", None)
-        scene_ds[var].encoding = {}
-
-    if not datacube_path.exists():
-        scene_ds.to_zarr(datacube_path, mode="w", consolidated=False)
-    else:
-        existing = xr.open_zarr(datacube_path, consolidated=False)
-        existing_times = pd.DatetimeIndex(existing.time.values)
-        existing.close()
-        if date.normalize() in existing_times.normalize():
-            if not overwrite_date:
-                logger.warning(f"Date {date.date()} already in datacube — skipping.")
-                ds.close()
-                return datacube_path
-        scene_ds.to_zarr(datacube_path, append_dim="time", consolidated=False)
-
-    ds.close()
-    return datacube_path
-
-
 def convert_l2w_to_zarr_cog(
     l2w_nc,
     output_dir,
@@ -596,6 +497,9 @@ def expected_outputs(
 
 # Returned in place of ACOLITE's 0 when it wrote none of the expected products.
 NO_OUTPUT_RETURNCODE = -2
+# Same, when ancillary data were requested with ancillary_on_failure="error"
+# and ACOLITE used its default values.
+ANCILLARY_RETURNCODE = -3
 
 
 def _missing_products(
@@ -664,26 +568,52 @@ def _acolite_version(acolite_executable: str) -> str:
     return str(exe)
 
 
-def _aquamatch_version() -> str:
-    try:
-        from importlib.metadata import version
+def _aquamatch_commit() -> str:
+    """Short commit of the AquaMatch code being run, or ``""``.
 
-        v = version("aquamatch")
-    except Exception:
-        v = "unknown"
+    The commit is read from git only when the package sits at the root of the
+    AquaMatch repository (a normal install inside another project would give
+    the commit of that project), and otherwise from the metadata pip writes
+    when it installs from git."""
+    package = Path(__file__).resolve().parent
+    root = package.parent
     try:
-        commit = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=Path(__file__).resolve().parent,
+        toplevel, commit = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel", "HEAD"],
+            cwd=package,
             capture_output=True,
             text=True,
             timeout=5,
-        ).stdout.strip()
-        if commit:
-            v = f"{v}+{commit}"
-    except Exception:
+            check=True,
+        ).stdout.split("\n")[:2]
+        pyproject = (root / "pyproject.toml").read_text()
+        if Path(toplevel).resolve() == root and re.search(
+            r"""^name\s*=\s*["']aquamatch["']""", pyproject, re.MULTILINE
+        ):
+            return commit[:7]
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return v
+
+    try:
+        import json
+        from importlib.metadata import distribution
+
+        dist = distribution("aquamatch")
+        if Path(dist.locate_file("aquamatch")).resolve() == package:
+            direct_url = json.loads(dist.read_text("direct_url.json") or "{}")
+            return direct_url.get("vcs_info", {}).get("commit_id", "")[:7]
+    except Exception:  # not installed, or unreadable metadata
+        pass
+    return ""
+
+
+def _aquamatch_version() -> str:
+    """``{version}+{commit}`` of the code being run. The version comes from
+    the code: the metadata of an editable install go stale."""
+    from aquamatch import __version__
+
+    commit = _aquamatch_commit()
+    return f"{__version__}+{commit}" if commit else __version__
 
 
 SCENES_INDEX = "scenes_index.csv"
@@ -717,6 +647,11 @@ def write_scenes_index(
         "l2w_nc",
         "l2w_tif",
         "l2w_not_computed",
+        "ancillary_status",
+        "ancillary_source",
+        "uoz",
+        "uwv",
+        "pressure",
         "acolite_version",
         "aquamatch_version",
     ]
@@ -746,7 +681,20 @@ def write_scenes_index(
             status = "dry_run"
         else:
             status = "error"
+        anc = r.get("ancillary") or parse_ancillary(
+            latest_log(out_dir) if out_dir else None,
+            requested=acolite_cfg.radcor.ancillary_data,
+        )
+        ancillary = {
+            "ancillary_status": anc["status"],
+            "ancillary_source": anc["source"],
+            **{
+                k: "" if anc[k] is None else anc[k] for k in ("uoz", "uwv", "pressure")
+            },
+        }
         if status == "existing" and stem in rows:
+            if not rows[stem].get("ancillary_status"):  # index of <= 0.2.0
+                rows[stem].update(ancillary)
             continue
         nc = sorted(out_dir.glob("*_L2W.nc")) if out_dir and out_dir.exists() else []
         tifs = (
@@ -765,6 +713,7 @@ def write_scenes_index(
             "l2w_nc": str(nc[0]) if nc else "",
             "l2w_tif": ";".join(str(t) for t in tifs),
             "l2w_not_computed": ";".join(r.get("l2w_not_computed") or []),
+            **ancillary,
             "acolite_version": acolite_version,
             "aquamatch_version": aquamatch_version,
         }
@@ -809,6 +758,7 @@ class AcoliteConfig:
         self.io.validate()
         self.s2.validate()
         self.dsf.validate()
+        self.radcor.validate()
         self.reproject.validate()
         self.output_format.validate()
         self.validate_l2w_parameters()
@@ -982,14 +932,8 @@ class AcoliteConfig:
 
         from aquamatch.l2w_products import parse_not_computed
 
-        # ACOLITE 2026 writes acolite_run_<ts>_log_file.txt; older: *.log
-        log_files = sorted(
-            list(output_dir.glob("acolite_run_*_log_file.txt"))
-            + list(output_dir.glob("acolite_run_*.log")),
-            key=lambda p: p.name,
-        )
         l2w_files = sorted(output_dir.glob("*L2W.nc"))
-        log_file = log_files[-1] if log_files else None
+        log_file = latest_log(output_dir)
         not_computed = parse_not_computed(log_file)
         if not_computed:
             logger.warning(
@@ -1012,6 +956,22 @@ class AcoliteConfig:
                 )
                 logger.error(error)
 
+        ancillary = parse_ancillary(log_file, requested=self.radcor.ancillary_data)
+        if returncode == 0 and ancillary["status"] in ("default", "partial"):
+            message = (
+                f"ACOLITE did not get the ancillary data of "
+                f"{Path(self.io.inputfile).name} and used default values "
+                f"({ancillary['status']}: uoz={ancillary['uoz']}, "
+                f"uwv={ancillary['uwv']}, pressure={ancillary['pressure']}; "
+                f"see {log_file})"
+            )
+            if self.radcor.ancillary_on_failure == "error":
+                returncode = ANCILLARY_RETURNCODE
+                error = message
+                logger.error(message)
+            else:
+                logger.warning(message)
+
         return {
             "returncode": returncode,
             "acolite_returncode": result.returncode,
@@ -1019,6 +979,7 @@ class AcoliteConfig:
             "log_file": log_file,
             "l2w_file": l2w_files[-1] if l2w_files else None,
             "l2w_not_computed": not_computed,
+            "ancillary": ancillary,
             "stdout": result.stdout,
             "stderr": result.stderr,
             "inputfile": self.io.inputfile,
@@ -1064,6 +1025,35 @@ class AcoliteConfig:
 
         return self._execute(settings_path)
 
+    def _check_ancillary_credentials(self) -> None:
+        """Warn (or fail, with ``ancillary_on_failure="error"``) when the
+        ancillary data are requested and ACOLITE has no Earthdata login."""
+        if not self.radcor.ancillary_data:
+            return
+        source = find_earthdata_credentials(self.acolite_executable)
+        if source:
+            logger.info(f"Earthdata credentials found in: {source}")
+            return
+        message = (
+            "ancillary_data is true but no Earthdata credentials were found: "
+            "ACOLITE will use default ozone, water vapour and pressure unless "
+            "the files are already in its data folder. Set EARTHDATA_u and "
+            "EARTHDATA_p in the .env, or a netrc entry for machine 'earthdata'."
+        )
+        if self.radcor.ancillary_on_failure == "error":
+            raise ValueError(message)
+        logger.warning(message)
+
+    def _ancillary_must_be_redone(self, scene_output: Path) -> bool:
+        """True for a processed scene that used default ancillary data, when
+        the configuration treats that as an error."""
+        if not self.radcor.ancillary_data:
+            return False
+        if self.radcor.ancillary_on_failure != "error":
+            return False
+        status = parse_ancillary(latest_log(scene_output))["status"]
+        return status in ("default", "partial")
+
     def run_batch(
         self,
         safe_list,
@@ -1085,8 +1075,11 @@ class AcoliteConfig:
         written in each resolution's output root.
         """
         self.s2.validate()
+        self.radcor.validate()
         self.output_format.validate()
         self.validate_l2w_parameters()
+        if safe_list and not dry_run:
+            self._check_ancillary_credentials()
 
         base_output = Path(base_output)
         if self.s2.multi_resolution:
@@ -1120,6 +1113,17 @@ class AcoliteConfig:
                 except Exception as exc:  # index is a convenience, never fatal
                     logger.warning(f"Could not write scenes index in {out_r}: {exc}")
             all_results.extend(results)
+
+        run_now = [r for r in all_results if r.get("ancillary")]
+        defaulted = [
+            r for r in run_now if r["ancillary"]["status"] in ("default", "partial")
+        ]
+        if defaulted:
+            logger.warning(
+                f"{len(defaulted)}/{len(run_now)} scene(s) processed with default "
+                "ancillary data (ozone, water vapour, pressure) instead of the "
+                f"values of their date — see ancillary_status in {SCENES_INDEX}."
+            )
         return all_results
 
     def _run_batch_single(
@@ -1181,7 +1185,9 @@ class AcoliteConfig:
 
             if skip_existing:
                 image_output_check = base_output / stem
-                if is_scene_processed(image_output_check, self):
+                if is_scene_processed(
+                    image_output_check, self
+                ) and not self._ancillary_must_be_redone(image_output_check):
                     logger.info(
                         f"  [{idx}/{total}] Already processed, skipping: {stem}"
                     )

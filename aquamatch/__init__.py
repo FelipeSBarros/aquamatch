@@ -19,6 +19,9 @@ an explicit import path::
     from aquamatch.api import run_insitu_pipeline
 """
 
+# Keep equal to the version in pyproject.toml (tests/test_version.py).
+__version__ = "0.2.0"
+
 from aquamatch.api import (
     run_insitu_pipeline,
     run_sentinel_pipeline,
