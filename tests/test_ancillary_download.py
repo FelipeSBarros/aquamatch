@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 import requests
 
-from aquamatch.ancillary import _merra2_path, find_met_dir, merra2_files
+from aquamatch.ancillary import (
+    _is_valid,
+    _merra2_path,
+    _missing_merra2,
+    find_met_dir,
+    merra2_files,
+)
+
+from .conftest import _netcdf_bytes
 
 
 def test_the_suite_cannot_reach_the_network():
@@ -100,3 +108,44 @@ class TestMetDir:
         first, last = merra2_files([_safe("20231231T224500")])[::2]
         assert _merra2_path(Path("m"), first) == Path("m/2023/365") / first
         assert _merra2_path(Path("m"), last) == Path("m/2024/001") / last
+
+
+HTML = b"<html><title>Earthdata Login</title></html>" * 2000  # above 50 KB
+
+
+class TestValidation:
+    def _file(self, tmp_path, content: bytes) -> Path:
+        path = tmp_path / "f.nc"
+        path.write_bytes(content)
+        return path
+
+    def test_valid(self, tmp_path):
+        assert _is_valid(self._file(tmp_path, _netcdf_bytes(tmp_path)))
+
+    def test_absent(self, tmp_path):
+        assert not _is_valid(tmp_path / "absent.nc")
+        assert not _is_valid(tmp_path)
+
+    def test_login_page(self, tmp_path):
+        assert not _is_valid(self._file(tmp_path, HTML))
+
+    def test_truncated(self, tmp_path):
+        content = _netcdf_bytes(tmp_path)[:-1000]
+        assert len(content) > 50 * 1024
+        assert not _is_valid(self._file(tmp_path, content))
+
+    def test_too_small(self, tmp_path):
+        """ACOLITE deletes the files under 50 KB, even readable ones."""
+        import netCDF4
+
+        path = tmp_path / "small.nc"
+        netCDF4.Dataset(path, "w").close()
+        assert not _is_valid(path)
+
+    def test_missing_files(self, tmp_path):
+        names = merra2_files([_safe("20240123T134659")])
+        for name, content in zip(names, (_netcdf_bytes(tmp_path), HTML)):
+            path = _merra2_path(tmp_path, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        assert _missing_merra2(names, tmp_path) == names[1:]

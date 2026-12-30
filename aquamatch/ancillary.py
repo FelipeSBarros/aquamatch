@@ -14,14 +14,19 @@ import logging
 import netrc
 import os
 import re
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
+
+import netCDF4
 
 logger = logging.getLogger(__name__)
 
 VALID_ON_FAILURE = {"warn", "error"}
 
+_MIN_SIZE = 50 * 1024  # ACOLITE deletes smaller files
+_NETCDF_LOCK = threading.Lock()  # HDF5 is not safe to use from several threads
 _SENSING_START = re.compile(r"_(\d{8}T\d{6})_")
 
 _VALUES = re.compile(r"\b(default|current) uoz: (\S+) uwv: (\S+) pressure: (\S+)")
@@ -208,3 +213,20 @@ def find_met_dir(acolite_executable: "str | Path | None") -> Optional[Path]:
 def _merra2_path(met_dir: Path, name: str) -> Path:
     """Where ACOLITE looks for the file: ``{met_dir}/{YYYY}/{DDD}/{name}``."""
     return met_dir / f"{datetime.strptime(name.split('.')[1], '%Y%m%dT%H%M%S'):%Y/%j}" / name
+
+
+def _is_valid(path: Path) -> bool:
+    """True for a complete NetCDF file: neither truncated nor a login page.
+    ACOLITE accepts any file with the right name."""
+    if not path.is_file() or path.stat().st_size < _MIN_SIZE:
+        return False
+    try:
+        with _NETCDF_LOCK, netCDF4.Dataset(path):
+            return True
+    except (OSError, RuntimeError):
+        return False
+
+
+def _missing_merra2(names: Iterable[str], met_dir: Path) -> list[str]:
+    """The files that are not in ``met_dir``, or are there but not valid."""
+    return [n for n in names if not _is_valid(_merra2_path(met_dir, n))]

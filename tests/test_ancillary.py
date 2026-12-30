@@ -135,7 +135,7 @@ class TestCredentials:
         monkeypatch.setenv("EARTHDATA_p", "p2")
         assert _earthdata_credentials(exe) == ("environment", ("env", "p2"))
         netrc = tmp_path / "netrc"
-        netrc.write_text("machine earthdata login '\"net\"' password '\"p1\"'\n".replace("'", ""))
+        netrc.write_text('machine earthdata login "net" password "p1"\n')
         netrc.chmod(0o600)
         monkeypatch.setenv("NETRC", str(netrc))
         assert _earthdata_credentials(exe) == ("netrc", ("net", "p1"))

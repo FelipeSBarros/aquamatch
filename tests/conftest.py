@@ -131,3 +131,21 @@ def _manifest_bytes(files: "dict[str, bytes]") -> bytes:
         '<?xml version="1.0"?><xfdu:XFDU xmlns:xfdu="urn:ccsds:schema:xfdu:1">'
         f"<dataObjectSection>{objects}</dataObjectSection></xfdu:XFDU>"
     ).encode()
+
+
+def _netcdf_bytes(tmp_path: Path) -> bytes:
+    """A small NetCDF with the variables ACOLITE reads (above 50 KB)."""
+    import uuid
+
+    import netCDF4
+    import numpy as np
+
+    path = tmp_path / f"{uuid.uuid4().hex}.nc"
+    with netCDF4.Dataset(path, "w") as d:
+        d.createDimension("lat", 100)
+        d.createDimension("lon", 100)
+        for name in ("TO3", "TQV", "PS"):
+            d.createVariable(name, "f8", ("lat", "lon"))[:] = np.ones((100, 100))
+    content = path.read_bytes()
+    path.unlink()
+    return content
