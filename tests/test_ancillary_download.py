@@ -13,6 +13,7 @@ from aquamatch.ancillary import (
     _is_valid,
     _merra2_path,
     _missing_merra2,
+    download_merra2,
     find_met_dir,
     merra2_files,
 )
@@ -284,3 +285,92 @@ class TestRetries:
         nasa.answers[NAME] = [requests.ConnectionError(f"/x?code={nasa.OAUTH_CODE}")]
         reason = _fetch(NAME, tmp_path / NAME, nasa.LOGIN)
         assert "ConnectionError" in reason and nasa.OAUTH_CODE not in reason
+
+
+SAFE = _safe("20240123T134659")
+FILES = merra2_files([SAFE])
+
+
+class TestDownload:
+    @pytest.fixture(autouse=True)
+    def _login(self, monkeypatch, tmp_path, waits, caplog):
+        caplog.set_level("DEBUG")
+        monkeypatch.setenv("NETRC", str(tmp_path / "no-netrc"))
+        monkeypatch.setenv("EARTHDATA_u", "the-user")
+        monkeypatch.setenv("EARTHDATA_p", "the-password")
+
+    def _no_login(self, monkeypatch):
+        monkeypatch.delenv("EARTHDATA_u")
+        monkeypatch.delenv("EARTHDATA_p")
+
+    def _on_disk(self, root, names, content):
+        for name in names:
+            path = _merra2_path(root / "data" / "MET", name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    def test_existing_downloaded_and_failed(self, nasa, tmp_path, caplog):
+        root = _install(tmp_path)
+        self._on_disk(root, FILES[:1], nasa.content)
+        nasa.answers[FILES[2]] = [404]
+        result = download_merra2([SAFE], root / "acolite")
+        reason = result["failed"].pop(FILES[2])
+        assert "404" in reason
+        assert result == {
+            "met_dir": root / "data" / "MET",
+            "n_files": 3,
+            "existing": 1,
+            "downloaded": 1,
+            "failed": {},
+        }
+        assert set(nasa.attempts) == set(FILES[1:])
+        assert _is_valid(_merra2_path(root / "data" / "MET", FILES[1]))
+        assert FILES[2] in caplog.text and reason in caplog.text
+
+    def test_all_on_disk_needs_neither_network_nor_credentials(
+        self, nasa, tmp_path, monkeypatch
+    ):
+        self._no_login(monkeypatch)
+        root = _install(tmp_path)
+        self._on_disk(root, FILES, nasa.content)
+        result = download_merra2([SAFE], root / "acolite")
+        assert (result["existing"], result["failed"]) == (3, {})
+        assert nasa.requests == []
+
+    def test_without_credentials(self, nasa, tmp_path, monkeypatch):
+        self._no_login(monkeypatch)
+        result = download_merra2([SAFE], _install(tmp_path) / "acolite")
+        assert list(result["failed"]) == FILES
+        assert "credentials" in result["failed"][FILES[0]]
+        assert nasa.requests == []
+
+    def test_without_acolite_folder(self, nasa, tmp_path):
+        result = download_merra2([SAFE], tmp_path / "absent" / "acolite")
+        assert result["met_dir"] is None
+        assert list(result["failed"]) == FILES
+        assert nasa.requests == []
+
+    def test_no_scenes(self, nasa, tmp_path):
+        result = download_merra2([], _install(tmp_path) / "acolite")
+        assert (result["n_files"], result["failed"]) == (0, {})
+
+    def test_rejected_login_stops_the_rest(self, nasa, tmp_path, monkeypatch):
+        monkeypatch.setenv("EARTHDATA_p", "wrong")
+        safes = [_safe(f"202401{d:02d}T134659") for d in range(1, 11)]
+        result = download_merra2(safes, _install(tmp_path) / "acolite", max_workers=1)
+        assert len(nasa.attempts) == 1
+        assert len(result["failed"]) == result["n_files"] == 30
+
+    @pytest.mark.parametrize("answer", [None, 401, 404, 500, HTML, "error"])
+    def test_nothing_secret_is_logged_or_returned(
+        self, nasa, tmp_path, caplog, answer
+    ):
+        if answer == "error":
+            answer = requests.ConnectionError(f"/x?code={nasa.OAUTH_CODE}")
+        if answer is not None:
+            nasa.answers = {name: [answer] for name in FILES}
+        result = download_merra2([SAFE], _install(tmp_path) / "acolite")
+        encoded = base64.b64encode(":".join(nasa.LOGIN).encode()).decode()
+        for secret in (*nasa.LOGIN, encoded, nasa.OAUTH_CODE):
+            assert secret not in caplog.text
+            assert secret not in repr(result)

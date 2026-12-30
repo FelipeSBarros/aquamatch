@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
@@ -320,3 +321,68 @@ def _store(content: bytes, path: Path) -> Optional[str]:
     except OSError as exc:
         return f"cannot write in {path.parent} ({type(exc).__name__})"
     return None
+
+
+def download_merra2(
+    safe_list: "Iterable[str | Path]",
+    acolite_executable: "str | Path | None",
+    max_workers: int = 4,
+) -> dict:
+    """
+    Download the MERRA-2 files the scenes need to the data folder of ACOLITE,
+    where it looks for them before trying to download them itself.
+
+    Valid files already there are kept, and with all of them on disk neither
+    the network nor the credentials are used. A file that cannot be obtained
+    is reported, never raised. That a file is on disk does not prove ACOLITE
+    used it: see :func:`parse_ancillary`.
+
+    Returns
+    -------
+    dict
+        ``met_dir`` (``None`` when the ACOLITE folder is not found); the counts
+        ``n_files``, ``existing`` and ``downloaded``; and ``failed``, the
+        reason for each file not obtained.
+    """
+    names = merra2_files(safe_list)
+    met_dir = find_met_dir(acolite_executable)
+    missing = names if met_dir is None else _missing_merra2(names, met_dir)
+    credentials = _earthdata_credentials(acolite_executable)[1] if missing else None
+
+    if met_dir is None:
+        reasons = ["the data folder of ACOLITE was not found"] * len(missing)
+    elif missing and credentials is None:
+        reasons = ["no Earthdata credentials"] * len(missing)
+    else:
+        rejected = threading.Event()
+
+        def fetch(name: str) -> Optional[str]:
+            if rejected.is_set():
+                return _REJECTED
+            reason = _fetch(name, _merra2_path(met_dir, name), credentials)
+            if reason == _REJECTED:
+                rejected.set()
+            return reason
+
+        if missing:
+            logger.info(f"Downloading {len(missing)} MERRA-2 file(s) to {met_dir}")
+        with ThreadPoolExecutor(max_workers) as pool:
+            reasons = list(pool.map(fetch, missing))
+
+    failed = {name: reason for name, reason in zip(missing, reasons) if reason}
+    result = {
+        "met_dir": met_dir,
+        "n_files": len(names),
+        "existing": len(names) - len(missing),
+        "downloaded": len(missing) - len(failed),
+        "failed": failed,
+    }
+    logger.info(
+        f"MERRA-2 ancillary files: {result['n_files']} needed, "
+        f"{result['existing']} on disk, {result['downloaded']} downloaded, "
+        f"{len(failed)} not obtained."
+    )
+    for reason in dict.fromkeys(failed.values()):
+        files = [name for name, r in failed.items() if r == reason]
+        logger.warning(f"Not obtained, {reason}: {', '.join(files)}")
+    return result
