@@ -19,6 +19,63 @@ logger = logging.getLogger(__name__)
 
 VALID_DOWNLOAD_STRATEGIES = {"best", "all", "same_day", "previous", "posterior"}
 
+# YAML keys of AquaMatch <= 0.1.7 that never reached ACOLITE (they were
+# written to the settings file under names ACOLITE does not know, so ACOLITE
+# ignored them). They are accepted with a warning and either renamed or
+# dropped. ``None`` = dropped.
+_DEPRECATED_KEYS: dict[str, dict[str, Optional[str]]] = {
+    "acolite": {
+        # Never had an effect; removed in 0.1.8 (no ACOLITE memory saving).
+        "low_memory": None,
+    },
+    "acolite.radcor": {
+        "dsf_path_reflectance": None,  # same role as acolite.dsf.dsf_aot_estimate
+    },
+    "acolite.glint": {
+        "glint_threshold": None,
+        "glint_mask_rhos": None,
+    },
+    "acolite.l2w": {
+        "l2w_mask_negative_rhos": "l2w_mask_negative_rhow",
+        "l2w_mask_water_expr": None,
+        "output_rhos": None,  # request rhos_* in l2w_parameters instead
+    },
+    "acolite.output_format": {
+        "export_geotiff": None,  # use l2r_export_geotiff
+        "map_rgb_maxrange": None,
+        "l2w_export_geotiff": "formats",  # true -> 'geotiff' in formats
+    },
+}
+
+
+def _apply_deprecations(raw: dict, context: str) -> dict:
+    rules = _DEPRECATED_KEYS.get(context, {})
+    if not raw or not rules:
+        return raw
+    raw = dict(raw)
+    for old, new in rules.items():
+        if old not in raw:
+            continue
+        value = raw.pop(old)
+        if new is None:
+            logger.warning(
+                f"[{context}] '{old}' is deprecated and ignored: ACOLITE has no "
+                "such setting (it never had an effect). Remove it from the YAML."
+            )
+        elif new == "formats":
+            formats = list(raw.get("formats") or ["netcdf"])
+            if value and "geotiff" not in formats:
+                formats.append("geotiff")
+            raw["formats"] = formats
+            logger.warning(
+                f"[{context}] 'l2w_export_geotiff' is deprecated; use "
+                f"formats: {formats}."
+            )
+        else:
+            raw.setdefault(new, value)
+            logger.warning(f"[{context}] '{old}' is deprecated; renamed to '{new}'.")
+    return raw
+
 
 @dataclass
 class InsituSection:
@@ -72,7 +129,6 @@ class AcoliteIOSection:
 @dataclass
 class AcoliteRadCorSection:
     aerosol_correction: str = "dsf"
-    dsf_path_reflectance: str = "tiled"
     dsf_tile_dimensions: list[int] = field(default_factory=lambda: [120, 120])
     dsf_minimum_tile_cover: float = 0.10
     ancillary_data: bool = True
@@ -84,34 +140,32 @@ class AcoliteRadCorSection:
 @dataclass
 class AcoliteGlintSection:
     glint_correction: bool = True
-    glint_method: str = "vanhellemont2019"
-    glint_threshold: float = 0.01
-    glint_mask_rhos: bool = True
-    glint_mask_rhos_threshold: float = 0.15
+    glint_method: str = "default"
+    glint_mask_rhos_wave: int = 1600
+    glint_mask_rhos_threshold: float = 0.05
 
 
 @dataclass
 class AcoliteL2WSection:
     l2w_parameters: list[str] = field(
         default_factory=lambda: [
+            "Rrs_*",
+            "rhow_*",
             "t_nechad",
             "spm_nechad",
             "chl_oc3",
-            "chl_re",
-            "aphy_443",
+            "chl_re_mishra",
+            "ndci",
             "fai",
-            "ndwi",
             "ndvi",
         ]
     )
     l2w_mask: bool = True
-    l2w_mask_negative_rhos: bool = True
+    l2w_mask_negative_rhow: bool = True
     l2w_mask_cirrus: bool = True
     l2w_mask_high_toa: bool = True
     l2w_mask_high_toa_threshold: float = 0.3
-    l2w_mask_water_expr: Optional[str] = "rhos_1600 < 0.0215"
     output_rhorc: bool = False
-    output_rhos: bool = True
     l2w_mask_wave: int = 1600
     l2w_mask_threshold: float = 0.0215
     l2w_mask_cirrus_threshold: float = 0.005
@@ -121,22 +175,23 @@ class AcoliteL2WSection:
 
 @dataclass
 class AcoliteOutputSection:
-    export_geotiff: bool = True
-    export_geotiff_coordinates: bool = True
+    formats: list[str] = field(default_factory=lambda: ["netcdf"])
+    keep_l1r: bool = True
+    keep_l2r: bool = True
+    l2r_export_geotiff: bool = False
+    export_geotiff_coordinates: bool = False
     export_cloud_optimized_geotiff: bool = False
     netcdf_compression: bool = True
     netcdf_compression_level: int = 4
     map_rgb: bool = False
-    map_rgb_maxrange: float = 0.15
     output_xy: bool = False
     output_geometry: bool = True
-    l2w_export_geotiff: bool = False
     copy_datasets: str = "lon,lat,rhot_*"
 
 
 @dataclass
 class AcoliteS2Section:
-    s2_target_res: int = 10
+    s2_target_res: Any = 10  # int, or a list such as [10, 20]
     merge_tiles: bool = False
     merge_full_tiles: bool = False
     extend_region: bool = False
@@ -156,6 +211,7 @@ class AcoliteDsfSection:
     dsf_filter_rhot: bool = False
     dsf_filter_percentile: int = 50
     dsf_smooth_aot: bool = False
+    dsf_write_aot_550: bool = False
     dsf_fixed_aot: Optional[float] = None
     dsf_aot_most_common_model: bool = True
     dsf_allow_lut_boundaries: bool = False
@@ -177,7 +233,9 @@ class DatacubeSection:
     output_path: str = "data/l2w_datacube.zarr"
     variables: Optional[list[str]] = None
     target_crs: str = "EPSG:4326"
-    target_resolution: float = 0.0001
+    # None = follow s2_target_res (metres for a projected CRS, ~metres in
+    # degrees for EPSG:4326); a number forces that grid spacing.
+    target_resolution: Optional[float] = None
     overwrite_date: bool = False
     zarr_chunks: dict = field(default_factory=lambda: {"time": 1, "y": 512, "x": 512})
 
@@ -186,7 +244,6 @@ class DatacubeSection:
 class AcoliteSection:
     enabled: bool = True
     acolite_executable: str = "/path/to/acolite/acolite.py"
-    low_memory: bool = False
     continue_on_error: bool = True
     skip_existing: bool = True
     io: AcoliteIOSection = field(default_factory=AcoliteIOSection)
@@ -352,6 +409,7 @@ class PipelineConfig:
         acolite_sub = {
             k: v for k, v in acolite_raw.items() if k not in _ACOLITE_SUBSECTIONS
         }
+        acolite_sub = _apply_deprecations(acolite_sub, "acolite")
         _check_keys(acolite_sub, AcoliteSection, context="acolite")
 
         io_raw = acolite_raw.get("io", {})
@@ -364,6 +422,11 @@ class PipelineConfig:
         dsf_raw = acolite_raw.get("dsf", {})
         reproject_raw = acolite_raw.get("reproject", {})
         datacube_raw = acolite_raw.get("datacube", {})
+
+        radcor_raw = _apply_deprecations(radcor_raw, "acolite.radcor")
+        glint_raw = _apply_deprecations(glint_raw, "acolite.glint")
+        l2w_raw = _apply_deprecations(l2w_raw, "acolite.l2w")
+        output_raw = _apply_deprecations(output_raw, "acolite.output_format")
 
         _check_keys(io_raw, AcoliteIOSection, context="acolite.io")
         _check_keys(radcor_raw, AcoliteRadCorSection, context="acolite.radcor")
@@ -404,6 +467,23 @@ class PipelineConfig:
 
         tiles = TilesSection.from_dict(tiles_raw or {})
 
+        if acolite.enabled:
+            # Fail early on L2W names ACOLITE would silently skip.
+            from aquamatch.l2w_products import validate_l2w_parameters
+            from aquamatch.acolite_spec import OutputConfig, S2Config
+
+            validate_l2w_parameters(
+                acolite.l2w.l2w_parameters, acolite.acolite_executable
+            )
+            OutputConfig(formats=list(acolite.output_format.formats)).validate()
+            S2Config(s2_target_res=acolite.s2.s2_target_res).validate()
+            if acolite.datacube.enabled and "netcdf" not in acolite.output_format.formats:
+                raise ValueError(
+                    "acolite.datacube.enabled requires 'netcdf' in "
+                    "acolite.output_format.formats (the datacube is built from "
+                    "the *_L2W.nc files)."
+                )
+
         return cls(
             campaign_name=raw.get("campaign_name", "rio_negro_2025"),
             description=raw.get("description", ""),
@@ -427,7 +507,6 @@ class PipelineConfig:
             DsfConfig,
             ReprojectConfig,
             AcoliteAtmosphericProcessor,
-            AcoliteGlintCorrection,
         )
 
         a = self.acolite
@@ -442,7 +521,6 @@ class PipelineConfig:
 
         radcor = RadCorConfig(
             aerosol_correction=AcoliteAtmosphericProcessor(a.radcor.aerosol_correction),
-            dsf_path_reflectance=a.radcor.dsf_path_reflectance,
             dsf_tile_dimensions=tuple(a.radcor.dsf_tile_dimensions),
             dsf_minimum_tile_cover=a.radcor.dsf_minimum_tile_cover,
             ancillary_data=a.radcor.ancillary_data,
@@ -453,22 +531,19 @@ class PipelineConfig:
 
         glint = GlintConfig(
             glint_correction=a.glint.glint_correction,
-            glint_method=AcoliteGlintCorrection(a.glint.glint_method),
-            glint_threshold=a.glint.glint_threshold,
-            glint_mask_rhos=a.glint.glint_mask_rhos,
+            glint_method=a.glint.glint_method,
+            glint_mask_rhos_wave=a.glint.glint_mask_rhos_wave,
             glint_mask_rhos_threshold=a.glint.glint_mask_rhos_threshold,
         )
 
         l2w = L2WConfig(
             l2w_parameters=list(a.l2w.l2w_parameters),
             l2w_mask=a.l2w.l2w_mask,
-            l2w_mask_negative_rhos=a.l2w.l2w_mask_negative_rhos,
+            l2w_mask_negative_rhow=a.l2w.l2w_mask_negative_rhow,
             l2w_mask_cirrus=a.l2w.l2w_mask_cirrus,
             l2w_mask_high_toa=a.l2w.l2w_mask_high_toa,
             l2w_mask_high_toa_threshold=a.l2w.l2w_mask_high_toa_threshold,
-            l2w_mask_water_expr=a.l2w.l2w_mask_water_expr,
             output_rhorc=a.l2w.output_rhorc,
-            output_rhos=a.l2w.output_rhos,
             l2w_mask_wave=a.l2w.l2w_mask_wave,
             l2w_mask_threshold=a.l2w.l2w_mask_threshold,
             l2w_mask_cirrus_threshold=a.l2w.l2w_mask_cirrus_threshold,
@@ -477,21 +552,26 @@ class PipelineConfig:
         )
 
         output_format = OutputConfig(
-            export_geotiff=a.output_format.export_geotiff,
+            formats=list(a.output_format.formats),
+            keep_l1r=a.output_format.keep_l1r,
+            keep_l2r=a.output_format.keep_l2r,
+            l2r_export_geotiff=a.output_format.l2r_export_geotiff,
             export_geotiff_coordinates=a.output_format.export_geotiff_coordinates,
             export_cloud_optimized_geotiff=a.output_format.export_cloud_optimized_geotiff,
             netcdf_compression=a.output_format.netcdf_compression,
             netcdf_compression_level=a.output_format.netcdf_compression_level,
             map_rgb=a.output_format.map_rgb,
-            map_rgb_maxrange=a.output_format.map_rgb_maxrange,
             output_xy=a.output_format.output_xy,
             output_geometry=a.output_format.output_geometry,
-            l2w_export_geotiff=a.output_format.l2w_export_geotiff,
             copy_datasets=a.output_format.copy_datasets,
         )
 
         s2 = S2Config(
-            s2_target_res=a.s2.s2_target_res,
+            s2_target_res=(
+                list(a.s2.s2_target_res)
+                if isinstance(a.s2.s2_target_res, (list, tuple))
+                else a.s2.s2_target_res
+            ),
             merge_tiles=a.s2.merge_tiles,
             merge_full_tiles=a.s2.merge_full_tiles,
             extend_region=a.s2.extend_region,
@@ -509,6 +589,7 @@ class PipelineConfig:
             dsf_nbands_fit=a.dsf.dsf_nbands_fit,
             dsf_filter_rhot=a.dsf.dsf_filter_rhot,
             dsf_filter_percentile=a.dsf.dsf_filter_percentile,
+            dsf_write_aot_550=a.dsf.dsf_write_aot_550,
             dsf_smooth_aot=a.dsf.dsf_smooth_aot,
             dsf_fixed_aot=a.dsf.dsf_fixed_aot,
             dsf_aot_most_common_model=a.dsf.dsf_aot_most_common_model,
@@ -803,72 +884,111 @@ class PipelineConfig:
             scl_kwargs=self.to_scl_kwargs(),
         )
 
-    def _run_l2w_datacube(self) -> dict:
+    def _datacube_jobs(self) -> list[tuple[int, Path, Path]]:
+        """``(resolution, l2w_root, zarr_path)`` for each datacube to build.
+
+        A list ``s2_target_res`` gives one datacube per resolution, named
+        ``{stem}_res{r}.zarr`` and fed from ``{io.output}/res{r}``; a single
+        integer keeps the legacy single datacube fed from ``{io.output}``.
+        """
         output_dir = Path(self.acolite.io.output)
-        l2w_files = sorted(output_dir.rglob("*_L2W.nc"))
-
-        if not l2w_files:
-            logger.warning(
-                f"  No L2W NetCDF files found under {output_dir} — "
-                "datacube not built."
-            )
-            return {
-                "status": "skipped",
-                "reason": f"No *_L2W.nc files under {output_dir}",
-            }
-
-        dc = self.acolite.datacube
-        output_path = Path(dc.output_path)
-        variables = dc.variables
-
-        logger.info(
-            f"  Building L2W datacube from {len(l2w_files)} files → {output_path}"
-        )
-        if variables:
-            logger.info(f"  Requested variables: {variables}")
-
-        stats = {"n_processed": 0, "n_skipped": 0, "n_error": 0}
-
-        for l2w_nc in l2w_files:
-            try:
-                if variables:
-                    import xarray as xr
-
-                    with xr.open_dataset(l2w_nc) as ds:
-                        missing = [v for v in variables if v not in ds.data_vars]
-                    if missing:
-                        logger.warning(
-                            f"  {l2w_nc.name}: requested variable(s) not found "
-                            f"and will be skipped: {missing}"
-                        )
-
-                append_l2w_to_datacube(
-                    l2w_nc=l2w_nc,
-                    datacube_path=output_path,
-                    target_crs=dc.target_crs,
-                    target_resolution=dc.target_resolution,
-                    variables=variables,
-                    zarr_chunks=dc.zarr_chunks,
-                    overwrite_date=dc.overwrite_date,
+        dc_path = Path(self.acolite.datacube.output_path)
+        res = self.acolite.s2.s2_target_res
+        if isinstance(res, (list, tuple)):
+            return [
+                (
+                    int(r),
+                    output_dir / f"res{int(r)}",
+                    dc_path.with_name(f"{dc_path.stem}_res{int(r)}{dc_path.suffix}"),
                 )
-                stats["n_processed"] += 1
-                logger.info(f"  Appended: {l2w_nc.name}")
+                for r in res
+            ]
+        return [(int(res), output_dir, dc_path)]
 
-            except Exception as exc:
-                logger.error(f"  Error appending {l2w_nc.name}: {exc}")
-                stats["n_error"] += 1
+    @staticmethod
+    def _derived_resolution(target_crs: str, resolution_m: int) -> float:
+        """Grid spacing for the datacube when ``target_resolution`` is None."""
+        try:
+            from pyproj import CRS
 
-        logger.info(
-            f"  L2W datacube complete — "
-            f"processed: {stats['n_processed']}, "
-            f"errors: {stats['n_error']}"
-        )
+            if CRS.from_user_input(target_crs).is_geographic:
+                return resolution_m / 111_320.0  # metres -> degrees (equator)
+        except Exception:
+            if str(target_crs).upper() in ("EPSG:4326", "WGS84", "OGC:CRS84"):
+                return resolution_m / 111_320.0
+        return float(resolution_m)
 
-        return {
-            "status": "ok",
-            "output_path": str(output_path),
-            **stats,
-        }
+    def _run_l2w_datacube(self) -> dict:
+        dc = self.acolite.datacube
+        variables = dc.variables
+        jobs = self._datacube_jobs()
+        per_res = {}
+
+        for res, l2w_root, output_path in jobs:
+            l2w_files = sorted(l2w_root.rglob("*_L2W.nc"))
+            if not l2w_files:
+                logger.warning(
+                    f"  No L2W NetCDF files found under {l2w_root} — "
+                    "datacube not built."
+                )
+                per_res[res] = {
+                    "status": "skipped",
+                    "reason": f"No *_L2W.nc files under {l2w_root}",
+                }
+                continue
+
+            target_resolution = (
+                dc.target_resolution
+                if dc.target_resolution is not None
+                else self._derived_resolution(dc.target_crs, res)
+            )
+            logger.info(
+                f"  Building L2W datacube ({res} m) from {len(l2w_files)} files "
+                f"→ {output_path} [grid {target_resolution} in {dc.target_crs}]"
+            )
+            if variables:
+                logger.info(f"  Requested variables: {variables}")
+
+            stats = {"n_processed": 0, "n_skipped": 0, "n_error": 0}
+            for l2w_nc in l2w_files:
+                try:
+                    if variables:
+                        import xarray as xr
+
+                        with xr.open_dataset(l2w_nc) as ds:
+                            missing = [v for v in variables if v not in ds.data_vars]
+                        if missing:
+                            logger.warning(
+                                f"  {l2w_nc.name}: requested variable(s) not found "
+                                f"and will be skipped: {missing}"
+                            )
+
+                    append_l2w_to_datacube(
+                        l2w_nc=l2w_nc,
+                        datacube_path=output_path,
+                        target_crs=dc.target_crs,
+                        target_resolution=target_resolution,
+                        variables=variables,
+                        zarr_chunks=dc.zarr_chunks,
+                        overwrite_date=dc.overwrite_date,
+                    )
+                    stats["n_processed"] += 1
+                    logger.info(f"  Appended: {l2w_nc.name}")
+
+                except Exception as exc:
+                    logger.error(f"  Error appending {l2w_nc.name}: {exc}")
+                    stats["n_error"] += 1
+
+            logger.info(
+                f"  L2W datacube ({res} m) complete — "
+                f"processed: {stats['n_processed']}, "
+                f"errors: {stats['n_error']}"
+            )
+            per_res[res] = {"status": "ok", "output_path": str(output_path), **stats}
+
+        if len(jobs) == 1:
+            return per_res[jobs[0][0]]
+        return {"status": "ok", "resolutions": per_res}
 
 
 _KNOWN_TOP_LEVEL = {

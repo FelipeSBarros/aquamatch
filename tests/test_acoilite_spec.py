@@ -623,74 +623,6 @@ class TestRunBatchSclExtension:
         assert results[0]["scl_used"] is True
 
 
-# ---------------------------------------------------------------------------
-# AcoliteConfig.low_memory — preset tests
-# ---------------------------------------------------------------------------
-
-
-class TestLowMemoryPreset:
-    """Tests for AcoliteConfig.low_memory() classmethod."""
-
-    def test_returns_acolite_config(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert isinstance(cfg, AcoliteConfig)
-
-    def test_dsf_tile_dimensions_reduced(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.radcor.dsf_tile_dimensions == (60, 60)
-
-    def test_dsf_path_reflectance_is_tiled(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.radcor.dsf_path_reflectance == "tiled"
-
-    def test_export_cog_is_false(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.output_format.export_cloud_optimized_geotiff is False
-
-    def test_map_rgb_is_false(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.output_format.map_rgb is False
-
-    def test_netcdf_compression_level_is_2(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.output_format.netcdf_compression_level == 2
-
-    def test_output_rhorc_is_false(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.l2w.output_rhorc is False
-
-    def test_kwargs_forwarded_io(self, tmp_path):
-        io = IOConfig(inputfile="", output=str(tmp_path))
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite", io=io)
-        assert cfg.io.output == str(tmp_path)
-
-    def test_settings_dict_contains_tile_dimensions(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        settings = cfg.to_settings_dict()
-        assert settings["dsf_tile_dimensions"] == "60,60"
-
-    def test_settings_dict_contains_correct_compression_level(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        settings = cfg.to_settings_dict()
-        assert settings["netcdf_compression_level"] == "2"
-
-    def test_can_override_tile_dimensions_directly(self):
-        """Tile dimensions can be further reduced by constructing RadCorConfig manually."""
-        from dataclasses import replace as dc_replace
-
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        cfg_smaller = dc_replace(cfg, radcor=RadCorConfig(dsf_tile_dimensions=(30, 30)))
-        assert cfg_smaller.radcor.dsf_tile_dimensions == (30, 30)
-
-    def test_s2_target_res_is_20(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.s2.s2_target_res == 20
-
-    def test_s2_target_res_in_settings_dict(self):
-        cfg = AcoliteConfig.low_memory(acolite_executable="/fake/acolite")
-        assert cfg.to_settings_dict()["s2_target_res"] == "20"
-
-
 # ===========================================================================
 # S2Config
 # ===========================================================================
@@ -923,8 +855,8 @@ class TestOutputConfigExtendedDefaults:
     def test_output_geometry_default_true(self):
         assert OutputConfig().output_geometry is True
 
-    def test_l2w_export_geotiff_default_false(self):
-        assert OutputConfig().l2w_export_geotiff is False
+    def test_formats_default_netcdf_only(self):
+        assert OutputConfig().formats == ["netcdf"]
 
     def test_copy_datasets_default(self):
         assert OutputConfig().copy_datasets == "lon,lat,rhot_*"
@@ -1123,23 +1055,31 @@ class TestBackwardCompatibility:
             io=IOConfig(inputfile="", output=str(tmp_path)),
         ).to_settings_dict()
 
-    def test_aerosol_correction_still_present(self, tmp_path):
-        assert self._settings(tmp_path)["aerosol_correction"] == "dsf"
+    def test_aerosol_correction_maps_to_acolite_key(self, tmp_path):
+        s = self._settings(tmp_path)
+        assert "aerosol_correction" not in s
+        assert s["atmospheric_correction_method"] == "dark_spectrum"
 
     def test_l2w_parameters_still_present(self, tmp_path):
         assert "l2w_parameters" in self._settings(tmp_path)
 
-    def test_glint_correction_still_present(self, tmp_path):
-        assert self._settings(tmp_path)["glint_correction"] == "true"
+    def test_glint_correction_maps_to_acolite_key(self, tmp_path):
+        s = self._settings(tmp_path)
+        assert "glint_correction" not in s
+        assert s["dsf_residual_glint_correction"] == "true"
+        assert s["dsf_residual_glint_correction_method"] == "default"
 
-    def test_export_geotiff_still_present(self, tmp_path):
-        assert self._settings(tmp_path)["export_geotiff"] == "true"
+    def test_geotiff_export_follows_formats(self, tmp_path):
+        s = self._settings(tmp_path)
+        assert "export_geotiff" not in s
+        assert s["l2w_export_geotiff"] == "false"
+        assert s["l2w_delete_netcdf"] == "false"
 
     def test_netcdf_compression_level_still_present(self, tmp_path):
         assert self._settings(tmp_path)["netcdf_compression_level"] == "4"
 
     def test_dsf_tile_dimensions_still_present(self, tmp_path):
-        assert self._settings(tmp_path)["dsf_tile_dimensions"] == "120,120"
+        assert self._settings(tmp_path)["dsf_tile_dimensions"] == "600,600"
 
     def test_output_rhorc_still_present(self, tmp_path):
         assert self._settings(tmp_path)["output_rhorc"] == "false"

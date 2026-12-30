@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import logging
+import re
 import subprocess
 from dataclasses import dataclass, field
 from dataclasses import replace
@@ -29,9 +30,31 @@ class AcoliteAtmosphericProcessor(str, Enum):
 
 
 class AcoliteGlintCorrection(str, Enum):
-    NONE = "none"
-    HEDLEY = "hedley"
-    VANHELLEMONT = "vanhellemont2019"
+    """Values of ACOLITE's ``dsf_residual_glint_correction_method``.
+
+    ``default`` is the residual glint correction of Vanhellemont (2019,
+    RSE 225:175-192), estimated from the SWIR bands; ``alternative`` forces
+    the glint estimate from ``glint_force_band``.
+    """
+
+    DEFAULT = "default"
+    ALTERNATIVE = "alternative"
+
+
+# Legacy AquaMatch values (<= 0.1.7) that never reached ACOLITE.
+_LEGACY_GLINT_METHODS = {
+    "vanhellemont2019": AcoliteGlintCorrection.DEFAULT,
+}
+
+# AquaMatch's ``aerosol_correction`` -> ACOLITE ``atmospheric_correction_method``.
+# TACT is a thermal processor run alongside the DSF (``tact_run``).
+_ATMOSPHERIC_CORRECTION_METHOD = {
+    "dsf": "dark_spectrum",
+    "exp": "exponential",
+    "tact": "dark_spectrum",
+}
+
+VALID_OUTPUT_FORMATS = {"netcdf", "geotiff"}
 
 
 class AcoliteSurfaceReflectance(str, Enum):
@@ -83,8 +106,7 @@ class TACTConfig:
 @dataclass
 class RadCorConfig:
     aerosol_correction: AcoliteAtmosphericProcessor = AcoliteAtmosphericProcessor.DSF
-    dsf_path_reflectance: str = "tiled"
-    dsf_tile_dimensions: tuple[int, int] = (120, 120)
+    dsf_tile_dimensions: tuple[int, int] = (600, 600)  # ACOLITE S2 default
     dsf_minimum_tile_cover: float = 0.10
     ancillary_data: bool = True
     uoz: float = 0.3
@@ -94,35 +116,68 @@ class RadCorConfig:
 
 @dataclass
 class GlintConfig:
+    """Residual sun glint correction of the DSF (Vanhellemont, 2019).
+
+    ``glint_correction`` maps to ACOLITE ``dsf_residual_glint_correction``,
+    ``glint_method`` to ``dsf_residual_glint_correction_method`` and
+    ``glint_mask_rhos_threshold`` to ``glint_mask_rhos_threshold`` (pixels
+    whose rhos at ``glint_mask_rhos_wave`` exceed it are not corrected).
+    """
+
     glint_correction: bool = True
-    glint_method: AcoliteGlintCorrection = AcoliteGlintCorrection.VANHELLEMONT
-    glint_threshold: float = 0.01
-    glint_mask_rhos: bool = True
-    glint_mask_rhos_threshold: float = 0.15
+    glint_method: AcoliteGlintCorrection = AcoliteGlintCorrection.DEFAULT
+    glint_mask_rhos_wave: int = 1600
+    glint_mask_rhos_threshold: float = 0.05
+
+    def __post_init__(self):
+        if isinstance(self.glint_method, str) and not isinstance(
+            self.glint_method, AcoliteGlintCorrection
+        ):
+            legacy = _LEGACY_GLINT_METHODS.get(self.glint_method)
+            if legacy is not None:
+                logger.warning(
+                    f"glint_method '{self.glint_method}' is a legacy AquaMatch "
+                    f"value; using ACOLITE '{legacy.value}' (Vanhellemont, 2019)."
+                )
+                self.glint_method = legacy
+            else:
+                try:
+                    self.glint_method = AcoliteGlintCorrection(self.glint_method)
+                except ValueError:
+                    raise ValueError(
+                        f"glint_method must be one of "
+                        f"{[m.value for m in AcoliteGlintCorrection]}, "
+                        f"got '{self.glint_method}'."
+                    ) from None
+
+
+DEFAULT_L2W_PARAMETERS = [
+    "Rrs_*",
+    "rhow_*",
+    "t_nechad",
+    "spm_nechad",
+    "chl_oc3",
+    "chl_re_mishra",
+    "ndci",
+    "fai",
+    "ndvi",
+]
 
 
 @dataclass
 class L2WConfig:
+    """L2W (water) products. Names are validated against ACOLITE's
+    ``config/parameter_labels.txt`` (see :mod:`aquamatch.l2w_products`)."""
+
     l2w_parameters: list[str] = field(
-        default_factory=lambda: [
-            "t_nechad",
-            "spm_nechad",
-            "chl_oc3",
-            "chl_re",
-            "aphy_443",
-            "fai",
-            "ndwi",
-            "ndvi",
-        ]
+        default_factory=lambda: list(DEFAULT_L2W_PARAMETERS)
     )
     l2w_mask: bool = True
-    l2w_mask_negative_rhos: bool = True
+    l2w_mask_negative_rhow: bool = True
     l2w_mask_cirrus: bool = True
     l2w_mask_high_toa: bool = True
     l2w_mask_high_toa_threshold: float = 0.3
-    l2w_mask_water_expr: Optional[str] = "rhos_1600 < 0.0215"
     output_rhorc: bool = False
-    output_rhos: bool = True
     l2w_mask_wave: int = 1600
     l2w_mask_threshold: float = 0.0215
     l2w_mask_cirrus_threshold: float = 0.005
@@ -132,22 +187,64 @@ class L2WConfig:
 
 @dataclass
 class OutputConfig:
-    export_geotiff: bool = True
-    export_geotiff_coordinates: bool = True
+    """Output files.
+
+    ``formats`` chooses the L2W deliverables: ``netcdf`` (the ACOLITE
+    ``*_L2W.nc``) and/or ``geotiff`` (one ``*_L2W_{parameter}.tif`` per
+    variable, native UTM grid, via ACOLITE ``l2w_export_geotiff``). With
+    ``geotiff`` only, ACOLITE deletes the L2W NetCDF after export
+    (``l2w_delete_netcdf``). ``keep_l1r`` / ``keep_l2r`` keep or delete the
+    intermediate NetCDFs (``l1r_delete_netcdf`` / ``l2r_delete_netcdf``).
+    """
+
+    formats: list[str] = field(default_factory=lambda: ["netcdf"])
+    keep_l1r: bool = True
+    keep_l2r: bool = True
+    l2r_export_geotiff: bool = False
+    export_geotiff_coordinates: bool = False
     export_cloud_optimized_geotiff: bool = False
     netcdf_compression: bool = True
     netcdf_compression_level: int = 4
     map_rgb: bool = False
-    map_rgb_maxrange: float = 0.15
     output_xy: bool = False
     output_geometry: bool = True
-    l2w_export_geotiff: bool = False
     copy_datasets: str = "lon,lat,rhot_*"
+
+    def validate(self) -> None:
+        formats = list(self.formats or [])
+        if not formats:
+            raise ValueError(
+                f"output_format.formats must contain at least one of "
+                f"{sorted(VALID_OUTPUT_FORMATS)}."
+            )
+        unknown = set(formats) - VALID_OUTPUT_FORMATS
+        if unknown:
+            raise ValueError(
+                f"Unknown output format(s) {sorted(unknown)}; valid: "
+                f"{sorted(VALID_OUTPUT_FORMATS)}."
+            )
+
+    @property
+    def netcdf(self) -> bool:
+        return "netcdf" in (self.formats or [])
+
+    @property
+    def geotiff(self) -> bool:
+        return "geotiff" in (self.formats or [])
 
 
 @dataclass
 class S2Config:
-    s2_target_res: int = 10
+    """Sentinel-2 options.
+
+    ``s2_target_res`` is either one resolution (10, 20 or 60 m; legacy flat
+    output ``{output}/{SAFE_stem}/``) or a list of them, e.g. ``[10, 20]``:
+    ACOLITE then runs once per resolution and each run writes to
+    ``{output}/res{r}/{SAFE_stem}/``. 20 m keeps the red-edge bands (B5-B7)
+    at their native resolution, which is what NDCI and red-edge chl need.
+    """
+
+    s2_target_res: "int | list[int]" = 10
     merge_tiles: bool = False
     merge_full_tiles: bool = False
     extend_region: bool = False
@@ -157,11 +254,27 @@ class S2Config:
     blackfill_max: float = 1.0
     blackfill_wave: int = 1600
 
+    @property
+    def multi_resolution(self) -> bool:
+        return isinstance(self.s2_target_res, (list, tuple))
+
+    @property
+    def resolutions(self) -> list[int]:
+        if self.multi_resolution:
+            return [int(r) for r in self.s2_target_res]
+        return [int(self.s2_target_res)]
+
     def validate(self) -> None:
-        if self.s2_target_res not in (10, 20, 60):
-            raise ValueError(
-                f"s2_target_res must be 10, 20, or 60 m, got {self.s2_target_res}."
-            )
+        values = self.resolutions
+        if not values:
+            raise ValueError("s2_target_res list must not be empty.")
+        if len(set(values)) != len(values):
+            raise ValueError(f"s2_target_res has repeated values: {values}.")
+        for r in values:
+            if r not in (10, 20, 60):
+                raise ValueError(
+                    f"s2_target_res must be 10, 20, or 60 m, got {r}."
+                )
         if not (0.0 <= self.blackfill_max <= 1.0):
             raise ValueError(
                 f"blackfill_max must be in [0, 1], got {self.blackfill_max}."
@@ -182,6 +295,9 @@ class DsfConfig:
     dsf_allow_lut_boundaries: bool = False
     dsf_min_tile_aot: float = 0.01
     dsf_max_tile_aot: float = 1.20
+    # Write the per-pixel aerosol optical thickness at 550 nm (aot_550) to
+    # the L2R NetCDF, to inspect the tiled AOT field.
+    dsf_write_aot_550: bool = False
 
     def validate(self) -> None:
         valid_aot = {"tiled", "fixed", "fixed_band"}
@@ -456,17 +572,25 @@ def expected_outputs(
     output_dir: Path | str,
     acolite_cfg: "AcoliteConfig",
 ) -> dict[str, Path | None]:
+    """First file of each ACOLITE product found in a scene output folder.
+
+    ``l2w`` is the L2W NetCDF (when ``netcdf`` is among the formats) and
+    ``l2w_tif`` the first L2W GeoTIFF (when ``geotiff`` is). Products that
+    the configuration does not produce or keep are ``None``.
+    """
     output_dir = Path(output_dir)
     l2w_enabled = bool(acolite_cfg.l2w.l2w_parameters)
+    fmt = acolite_cfg.output_format
 
     def _first(pattern: str) -> Path | None:
         matches = sorted(output_dir.glob(pattern))
         return matches[0] if matches else None
 
     return {
-        "l1r": _first("*_L1R.nc"),
-        "l2r": _first("*_L2R.nc"),
-        "l2w": _first("*_L2W.nc") if l2w_enabled else None,
+        "l1r": _first("*_L1R.nc") if fmt.keep_l1r else None,
+        "l2r": _first("*_L2R.nc") if fmt.keep_l2r else None,
+        "l2w": _first("*_L2W.nc") if (l2w_enabled and fmt.netcdf) else None,
+        "l2w_tif": _first("*_L2W_*.tif") if (l2w_enabled and fmt.geotiff) else None,
     }
 
 
@@ -474,20 +598,155 @@ def is_scene_processed(
     output_dir: Path | str,
     acolite_cfg: "AcoliteConfig",
 ) -> bool:
+    """True when every product the configuration keeps is already on disk."""
     output_dir = Path(output_dir)
     if not output_dir.exists():
         return False
 
     l2w_enabled = bool(acolite_cfg.l2w.l2w_parameters)
+    fmt = acolite_cfg.output_format
     outputs = expected_outputs(output_dir, acolite_cfg)
 
-    if outputs["l1r"] is None or outputs["l2r"] is None:
-        return False
+    required = []
+    if fmt.keep_l1r:
+        required.append("l1r")
+    if fmt.keep_l2r:
+        required.append("l2r")
+    if l2w_enabled and fmt.netcdf:
+        required.append("l2w")
+    if l2w_enabled and fmt.geotiff:
+        required.append("l2w_tif")
+    if not required:
+        # Nothing is kept: fall back to the L2R, the last product ACOLITE
+        # always writes before any deletion.
+        return expected_outputs(output_dir, acolite_cfg)["l2r"] is not None
 
-    if l2w_enabled and outputs["l2w"] is None:
-        return False
+    return all(outputs[k] is not None for k in required)
 
-    return True
+
+def _acolite_version(acolite_executable: str) -> str:
+    """Best-effort ACOLITE version: the release folder name (e.g.
+    ``acolite_py_linux_20260421.0``) or the executable path."""
+    exe = Path(acolite_executable).expanduser()
+    for part in [exe, *exe.parents]:
+        m = re.search(r"acolite[\w.-]*?(\d{8}(?:\.\d+)?)", part.name)
+        if m:
+            return part.name
+    return str(exe)
+
+
+def _aquamatch_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        v = version("aquamatch")
+    except Exception:
+        v = "unknown"
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        if commit:
+            v = f"{v}+{commit}"
+    except Exception:
+        pass
+    return v
+
+
+SCENES_INDEX = "scenes_index.csv"
+
+
+def write_scenes_index(
+    base_output: Path | str,
+    results: list[dict],
+    acolite_cfg: "AcoliteConfig",
+) -> Path:
+    """Write ``{base_output}/scenes_index.csv``: one row per scene with the
+    paths of the L2W NetCDF / GeoTIFFs, so that downstream tools (SNAP
+    PixEx, QGIS, AquaMatch extractors) can find each product.
+
+    Rows of earlier runs whose scene is not in ``results`` are kept.
+    """
+    import csv
+
+    from aquamatch.sentinel_data import _tile_from_scene_id
+
+    base_output = Path(base_output)
+    base_output.mkdir(parents=True, exist_ok=True)
+    index_path = base_output / SCENES_INDEX
+    columns = [
+        "scene",
+        "acquisition_date",
+        "tile",
+        "s2_target_res",
+        "status",
+        "output_dir",
+        "l2w_nc",
+        "l2w_tif",
+        "l2w_not_computed",
+        "acolite_version",
+        "aquamatch_version",
+    ]
+
+    rows: dict[str, dict] = {}
+    if index_path.exists():
+        with index_path.open(newline="") as f:
+            for row in csv.DictReader(f):
+                rows[row["scene"]] = row
+
+    acolite_version = _acolite_version(acolite_cfg.acolite_executable)
+    aquamatch_version = _aquamatch_version()
+    res = acolite_cfg.s2.resolutions[0]
+
+    for r in results:
+        stem = Path(r.get("inputfile", "")).stem
+        if not stem:
+            continue
+        out_dir = Path(r["output_dir"]) if r.get("output_dir") else None
+        if r.get("skipped"):
+            status = "missing_input"
+        elif r.get("skipped_existing"):
+            status = "existing"
+        elif r.get("returncode") == 0:
+            status = "ok"
+        elif r.get("returncode") is None:
+            status = "dry_run"
+        else:
+            status = "error"
+        if status == "existing" and stem in rows:
+            continue
+        nc = sorted(out_dir.glob("*_L2W.nc")) if out_dir and out_dir.exists() else []
+        tifs = (
+            sorted(out_dir.glob("*_L2W_*.tif")) if out_dir and out_dir.exists() else []
+        )
+        m = re.search(r"_(\d{8})T", stem)
+        rows[stem] = {
+            "scene": stem,
+            "acquisition_date": (
+                f"{m.group(1)[:4]}-{m.group(1)[4:6]}-{m.group(1)[6:]}" if m else ""
+            ),
+            "tile": _tile_from_scene_id(stem) or "",
+            "s2_target_res": res,
+            "status": status,
+            "output_dir": str(out_dir) if out_dir else "",
+            "l2w_nc": str(nc[0]) if nc else "",
+            "l2w_tif": ";".join(str(t) for t in tifs),
+            "l2w_not_computed": ";".join(r.get("l2w_not_computed") or []),
+            "acolite_version": acolite_version,
+            "aquamatch_version": aquamatch_version,
+        }
+
+    with index_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for stem in sorted(rows):
+            writer.writerow(rows[stem])
+    logger.info(f"Scenes index written: {index_path} ({len(rows)} scenes)")
+    return index_path
 
 
 @dataclass
@@ -506,6 +765,13 @@ class AcoliteConfig:
     dsf: DsfConfig = field(default_factory=DsfConfig)
     reproject: ReprojectConfig = field(default_factory=ReprojectConfig)
 
+    def validate_l2w_parameters(self) -> None:
+        """Fail on L2W names unknown to the configured ACOLITE."""
+        from aquamatch.l2w_products import validate_l2w_parameters
+
+        if self.l2w.l2w_parameters:
+            validate_l2w_parameters(self.l2w.l2w_parameters, self.acolite_executable)
+
     def validate(self) -> None:
         if not Path(self.acolite_executable).expanduser().exists():
             raise FileNotFoundError(
@@ -515,6 +781,8 @@ class AcoliteConfig:
         self.s2.validate()
         self.dsf.validate()
         self.reproject.validate()
+        self.output_format.validate()
+        self.validate_l2w_parameters()
 
         if (
             self.tact.tact_run
@@ -533,7 +801,20 @@ class AcoliteConfig:
                 f"got {self.output_format.netcdf_compression_level}."
             )
 
+    def for_resolution(self, resolution: int) -> "AcoliteConfig":
+        """Copy of this configuration with a single ``s2_target_res``."""
+        return replace(self, s2=replace(self.s2, s2_target_res=int(resolution)))
+
     def to_settings_dict(self) -> dict[str, str]:
+        """ACOLITE settings (``key=value``). Only keys that exist in
+        ACOLITE's ``config/defaults.txt`` are written."""
+        if self.s2.multi_resolution and len(self.s2.resolutions) > 1:
+            raise ValueError(
+                "to_settings_dict() needs a single s2_target_res; use "
+                "for_resolution(r) for each of "
+                f"{self.s2.resolutions} (run_batch does this)."
+            )
+
         d: dict[str, str] = {}
 
         d["inputfile"] = self.io.inputfile
@@ -546,66 +827,63 @@ class AcoliteConfig:
         if self.io.polygon_clip:
             d["polygon_clip"] = "true"
 
-        d["aerosol_correction"] = self.radcor.aerosol_correction.value
-        d["dsf_path_reflectance"] = self.radcor.dsf_path_reflectance
+        d["atmospheric_correction_method"] = _ATMOSPHERIC_CORRECTION_METHOD[
+            AcoliteAtmosphericProcessor(self.radcor.aerosol_correction).value
+        ]
         rows, cols = self.radcor.dsf_tile_dimensions
         d["dsf_tile_dimensions"] = f"{rows},{cols}"
-        d["dsf_minimum_tile_cover"] = str(self.radcor.dsf_minimum_tile_cover)
+        d["dsf_min_tile_cover"] = str(self.radcor.dsf_minimum_tile_cover)
         d["ancillary_data"] = str(self.radcor.ancillary_data).lower()
         if not self.radcor.ancillary_data:
-            d["uoz"] = str(self.radcor.uoz)
-            d["uwv"] = str(self.radcor.uwv)
-            d["pressure"] = str(self.radcor.pressure)
+            d["uoz_default"] = str(self.radcor.uoz)
+            d["uwv_default"] = str(self.radcor.uwv)
+            d["pressure_default"] = str(self.radcor.pressure)
 
         d["tact_run"] = str(self.tact.tact_run).lower()
         if self.tact.tact_run:
             d["tact_emissivity"] = str(self.tact.tact_emissivity)
             d["tact_reanalysis"] = self.tact.tact_reanalysis
 
-        d["glint_correction"] = str(self.glint.glint_correction).lower()
+        d["dsf_residual_glint_correction"] = str(self.glint.glint_correction).lower()
         if self.glint.glint_correction:
-            d["glint_method"] = self.glint.glint_method.value
-            d["glint_threshold"] = str(self.glint.glint_threshold)
-            d["glint_mask_rhos"] = str(self.glint.glint_mask_rhos).lower()
-            if self.glint.glint_mask_rhos:
-                d["glint_mask_rhos_threshold"] = str(
-                    self.glint.glint_mask_rhos_threshold
-                )
+            d["dsf_residual_glint_correction_method"] = AcoliteGlintCorrection(
+                self.glint.glint_method
+            ).value
+            d["glint_mask_rhos_wave"] = str(self.glint.glint_mask_rhos_wave)
+            d["glint_mask_rhos_threshold"] = str(self.glint.glint_mask_rhos_threshold)
 
         d["l2w_parameters"] = ",".join(self.l2w.l2w_parameters)
         d["l2w_mask"] = str(self.l2w.l2w_mask).lower()
-        d["l2w_mask_negative_rhos"] = str(self.l2w.l2w_mask_negative_rhos).lower()
+        d["l2w_mask_negative_rhow"] = str(self.l2w.l2w_mask_negative_rhow).lower()
         d["l2w_mask_cirrus"] = str(self.l2w.l2w_mask_cirrus).lower()
         d["l2w_mask_high_toa"] = str(self.l2w.l2w_mask_high_toa).lower()
         d["l2w_mask_high_toa_threshold"] = str(self.l2w.l2w_mask_high_toa_threshold)
-        if self.l2w.l2w_mask_water_expr is not None:
-            d["l2w_mask_water_expr"] = self.l2w.l2w_mask_water_expr
         d["output_rhorc"] = str(self.l2w.output_rhorc).lower()
-        d["output_rhos"] = str(self.l2w.output_rhos).lower()
         d["l2w_mask_wave"] = str(self.l2w.l2w_mask_wave)
         d["l2w_mask_threshold"] = str(self.l2w.l2w_mask_threshold)
         d["l2w_mask_cirrus_threshold"] = str(self.l2w.l2w_mask_cirrus_threshold)
         d["l2w_mask_smooth"] = str(self.l2w.l2w_mask_smooth).lower()
         d["l2w_mask_smooth_sigma"] = str(self.l2w.l2w_mask_smooth_sigma)
 
-        d["export_geotiff"] = str(self.output_format.export_geotiff).lower()
-        d["export_geotiff_coordinates"] = str(
-            self.output_format.export_geotiff_coordinates
-        ).lower()
+        fmt = self.output_format
+        d["l2w_export_geotiff"] = str(fmt.geotiff).lower()
+        d["l2w_delete_netcdf"] = str(fmt.geotiff and not fmt.netcdf).lower()
+        d["l1r_delete_netcdf"] = str(not fmt.keep_l1r).lower()
+        d["l2r_delete_netcdf"] = str(not fmt.keep_l2r).lower()
+        d["l2r_export_geotiff"] = str(fmt.l2r_export_geotiff).lower()
+        d["export_geotiff_coordinates"] = str(fmt.export_geotiff_coordinates).lower()
         d["export_cloud_optimized_geotiff"] = str(
-            self.output_format.export_cloud_optimized_geotiff
+            fmt.export_cloud_optimized_geotiff
         ).lower()
-        d["netcdf_compression"] = str(self.output_format.netcdf_compression).lower()
-        d["netcdf_compression_level"] = str(self.output_format.netcdf_compression_level)
-        d["map_rgb"] = str(self.output_format.map_rgb).lower()
-        if self.output_format.map_rgb:
-            d["map_rgb_maxrange"] = str(self.output_format.map_rgb_maxrange)
-        d["output_xy"] = str(self.output_format.output_xy).lower()
-        d["output_geometry"] = str(self.output_format.output_geometry).lower()
-        d["l2w_export_geotiff"] = str(self.output_format.l2w_export_geotiff).lower()
-        d["copy_datasets"] = self.output_format.copy_datasets
+        d["netcdf_compression"] = str(fmt.netcdf_compression).lower()
+        d["netcdf_compression_level"] = str(fmt.netcdf_compression_level)
+        d["rgb_rhot"] = str(fmt.map_rgb).lower()
+        d["rgb_rhos"] = str(fmt.map_rgb).lower()
+        d["output_xy"] = str(fmt.output_xy).lower()
+        d["output_geometry"] = str(fmt.output_geometry).lower()
+        d["copy_datasets"] = fmt.copy_datasets
 
-        d["s2_target_res"] = str(self.s2.s2_target_res)
+        d["s2_target_res"] = str(self.s2.resolutions[0])
         d["merge_tiles"] = str(self.s2.merge_tiles).lower()
         d["merge_full_tiles"] = str(self.s2.merge_full_tiles).lower()
         d["extend_region"] = str(self.s2.extend_region).lower()
@@ -623,6 +901,7 @@ class AcoliteConfig:
         if self.dsf.dsf_filter_rhot:
             d["dsf_filter_percentile"] = str(self.dsf.dsf_filter_percentile)
         d["dsf_smooth_aot"] = str(self.dsf.dsf_smooth_aot).lower()
+        d["dsf_write_aot_550"] = str(self.dsf.dsf_write_aot_550).lower()
         if self.dsf.dsf_fixed_aot is not None:
             d["dsf_fixed_aot"] = str(self.dsf.dsf_fixed_aot)
         d["dsf_aot_most_common_model"] = str(self.dsf.dsf_aot_most_common_model).lower()
@@ -672,13 +951,28 @@ class AcoliteConfig:
             logger.error(f"ACOLITE exited with code {result.returncode}")
             logger.error(result.stderr)
 
-        log_files = sorted(output_dir.glob("acolite_run_*.log"))
+        from aquamatch.l2w_products import parse_not_computed
+
+        # ACOLITE 2026 writes acolite_run_<ts>_log_file.txt; older: *.log
+        log_files = sorted(
+            list(output_dir.glob("acolite_run_*_log_file.txt"))
+            + list(output_dir.glob("acolite_run_*.log")),
+            key=lambda p: p.name,
+        )
         l2w_files = sorted(output_dir.glob("*L2W.nc"))
+        log_file = log_files[-1] if log_files else None
+        not_computed = parse_not_computed(log_file)
+        if not_computed:
+            logger.warning(
+                f"ACOLITE did not compute L2W parameter(s) {not_computed} "
+                f"for {Path(self.io.inputfile).name} (see {log_file})."
+            )
 
         return {
             "returncode": result.returncode,
-            "log_file": log_files[-1] if log_files else None,
+            "log_file": log_file,
             "l2w_file": l2w_files[-1] if l2w_files else None,
+            "l2w_not_computed": not_computed,
             "stdout": result.stdout,
             "stderr": result.stderr,
             "inputfile": self.io.inputfile,
@@ -686,6 +980,20 @@ class AcoliteConfig:
         }
 
     def run(self, dry_run: bool = False) -> dict:
+        """Process ``io.inputfile``. With several ``s2_target_res`` values,
+        each resolution goes to ``{io.output}/res{r}`` and the return value
+        is ``{"resolutions": {r: result, ...}}``."""
+        if self.s2.multi_resolution:
+            self.s2.validate()
+            out = {}
+            for r in self.s2.resolutions:
+                cfg_r = self.for_resolution(r)
+                cfg_r.io = replace(
+                    cfg_r.io, output=str(Path(self.io.output) / f"res{r}")
+                )
+                out[r] = cfg_r.run(dry_run=dry_run)
+            return {"resolutions": out}
+
         self.validate()
         output_dir = Path(self.io.output)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -711,6 +1019,64 @@ class AcoliteConfig:
         return self._execute(settings_path)
 
     def run_batch(
+        self,
+        safe_list,
+        base_output,
+        dry_run=False,
+        continue_on_error=True,
+        use_scl=False,
+        scl_dir=None,
+        scl_kwargs=None,
+        tile_config=None,
+        skip_existing: bool = True,
+    ) -> list[dict]:
+        """Process every SAFE in ``safe_list``.
+
+        With a list ``s2_target_res`` (e.g. ``[10, 20]``) the whole batch is
+        run once per resolution into ``{base_output}/res{r}/{stem}/``; with a
+        single integer the legacy layout ``{base_output}/{stem}/`` is kept.
+        Each result carries ``s2_target_res``, and a ``scenes_index.csv`` is
+        written in each resolution's output root.
+        """
+        self.s2.validate()
+        self.output_format.validate()
+        self.validate_l2w_parameters()
+
+        base_output = Path(base_output)
+        if self.s2.multi_resolution:
+            runs = [
+                (self.for_resolution(r), base_output / f"res{r}")
+                for r in self.s2.resolutions
+            ]
+        else:
+            runs = [(self, base_output)]
+
+        all_results = []
+        for cfg_r, out_r in runs:
+            res = cfg_r.s2.resolutions[0]
+            logger.info(f"=== ACOLITE batch at {res} m → {out_r} ===")
+            results = cfg_r._run_batch_single(
+                safe_list=safe_list,
+                base_output=out_r,
+                dry_run=dry_run,
+                continue_on_error=continue_on_error,
+                use_scl=use_scl,
+                scl_dir=scl_dir,
+                scl_kwargs=scl_kwargs,
+                tile_config=tile_config,
+                skip_existing=skip_existing,
+            )
+            for r in results:
+                r["s2_target_res"] = res
+            if results:
+                try:
+                    write_scenes_index(out_r, results, cfg_r)
+                except Exception as exc:  # index is a convenience, never fatal
+                    logger.warning(f"Could not write scenes index in {out_r}: {exc}")
+            all_results.extend(results)
+        return all_results
+
+    def _run_batch_single(
         self,
         safe_list,
         base_output,
@@ -999,33 +1365,13 @@ class AcoliteConfig:
         )
         return cls(acolite_executable=acolite_executable, io=io, **kwargs)
 
-    @classmethod
-    def low_memory(cls, acolite_executable: str, **kwargs) -> "AcoliteConfig":
-        return cls(
-            acolite_executable=acolite_executable,
-            radcor=RadCorConfig(
-                dsf_tile_dimensions=(60, 60),
-                dsf_path_reflectance="tiled",
-            ),
-            l2w=L2WConfig(
-                output_rhorc=False,
-                output_rhos=True,
-                l2w_mask_water_expr="rhos_1600 < 0.0215",
-            ),
-            output_format=OutputConfig(
-                export_cloud_optimized_geotiff=False,
-                map_rgb=False,
-                netcdf_compression=True,
-                netcdf_compression_level=2,
-            ),
-            s2=S2Config(
-                s2_target_res=20,
-            ),
-            **kwargs,
-        )
-
     def __repr__(self) -> str:
-        settings = self.to_settings_dict()
+        cfg = self
+        if self.s2.multi_resolution and len(self.s2.resolutions) > 1:
+            cfg = self.for_resolution(self.s2.resolutions[0])
+        settings = cfg.to_settings_dict()
+        if cfg is not self:
+            settings["s2_target_res"] = ",".join(map(str, self.s2.resolutions))
         lines = "\n".join(f"  {k} = {v}" for k, v in settings.items())
         return f"AcoliteConfig(\n{lines}\n)"
 
