@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import base64
+import csv
 from pathlib import Path
 
 import pytest
 
-from aquamatch.acolite_spec import AcoliteConfig, IOConfig, RadCorConfig, S2Config
+from aquamatch.acolite_spec import (
+    ANCILLARY_RETURNCODE,
+    SCENES_INDEX,
+    AcoliteConfig,
+    IOConfig,
+    RadCorConfig,
+    S2Config,
+    run_acolite_pipeline,
+)
 from aquamatch.ancillary import _merra2_path, merra2_files
 from aquamatch.pipeline_config import PipelineConfig
 
-from .conftest import _make_safe
+from .conftest import _make_safe, _write_yaml
 
 SCENE = "S2A_MSIL1C_20240123T134659_N0510_R024_T21HVD_20240123T170000.SAFE"
 OTHER = "S2B_MSIL1C_20240202T134659_N0510_R024_T21HVD_20240202T170000.SAFE"
@@ -223,3 +233,96 @@ class TestBatch:
         )
         assert [r["ancillary"]["status"] for r in results] == ["default", "ok"]
         assert FILES[0] in caplog.text
+
+
+@pytest.mark.usefixtures("login")
+class TestFullRun:
+    """From the YAML to ``scenes_index.csv``. Only NASA and ACOLITE are fake."""
+
+    def _run(self, acolite, tmp_path, on_failure="warn", scenes=(SCENE,)):
+        for scene in scenes:
+            _make_safe(tmp_path / "safe", scene)
+        path = _write_yaml(
+            tmp_path,
+            f"""
+insitu: {{enabled: false}}
+sentinel: {{enabled: false}}
+download: {{enabled: false}}
+acolite:
+  enabled: true
+  acolite_executable: {acolite.exe}
+  io: {{safe_dir: {tmp_path}/safe, output: {tmp_path}/out}}
+  radcor: {{ancillary_data: true, ancillary_on_failure: {on_failure}}}
+  s2: {{s2_target_res: 10}}
+  datacube: {{enabled: false}}
+""",
+        )
+        summary = PipelineConfig.from_yaml(path).run()
+        return summary["acolite"], self._index(tmp_path)
+
+    def _index(self, tmp_path):
+        with (tmp_path / "out" / SCENES_INDEX).open() as f:
+            return list(csv.DictReader(f))
+
+    def test_values_of_the_date(self, acolite, nasa, tmp_path):
+        summary, (row,) = self._run(acolite, tmp_path)
+        assert summary["n_success"] == 1
+        assert row["ancillary_status"] == "ok"
+        assert (row["uoz"], row["uwv"], row["pressure"]) == ("0.28", "2.31", "1002.1")
+
+    def test_file_not_published_with_warn(self, acolite, nasa, tmp_path, caplog):
+        nasa.answers[FILES[1]] = [404]
+        summary, (row,) = self._run(acolite, tmp_path)
+        assert summary["n_success"] == 1
+        assert (row["status"], row["ancillary_status"]) == ("ok", "default")
+        assert FILES[1] in caplog.text
+
+    def test_file_not_published_with_error(self, acolite, nasa, tmp_path):
+        nasa.answers[FILES[1]] = [404]
+        summary, (row,) = self._run(acolite, tmp_path, "error")
+        assert summary["scenes"][0]["returncode"] == ANCILLARY_RETURNCODE
+        assert row["status"] == "error"
+        del nasa.answers[FILES[1]]  # published later
+        summary, (row,) = self._run(acolite, tmp_path, "error")
+        assert (row["status"], row["ancillary_status"]) == ("ok", "ok")
+
+    def test_second_run_does_not_connect(self, acolite, nasa, tmp_path):
+        self._run(acolite, tmp_path)
+        nasa.requests.clear()
+        self._run(acolite, tmp_path)
+        assert nasa.requests == []
+
+    def test_many_scenes(self, acolite, nasa, tmp_path):
+        """More files than workers, day changes included."""
+        scenes = [
+            f"S2A_MSIL1C_202312{d}T224659_N0510_R024_T01KAB_202312{d}T233000.SAFE"
+            for d in range(20, 32)
+        ]
+        _, rows = self._run(acolite, tmp_path, scenes=scenes)
+        assert {r["ancillary_status"] for r in rows} == {"ok"}
+        assert len(nasa.attempts) == 36
+        assert (acolite.met_dir / "2024" / "001").is_dir()
+
+    def test_python_function(self, acolite, nasa, tmp_path):
+        _make_safe(tmp_path / "safe", SCENE)
+        result = run_acolite_pipeline(
+            acolite_executable=str(acolite.exe),
+            safe_dir=tmp_path / "safe",
+            output=tmp_path / "out",
+        )
+        assert result["status"] == "success"
+        assert self._index(tmp_path)[0]["ancillary_status"] == "ok"
+
+    @pytest.mark.parametrize("answer", [None, 401, 404])
+    def test_nothing_secret_is_written(
+        self, acolite, nasa, tmp_path, caplog, answer
+    ):
+        caplog.set_level("DEBUG")
+        if answer:
+            nasa.answers = {name: [answer] for name in FILES}
+        summary, _ = self._run(acolite, tmp_path)
+        written = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+        text = written.decode(errors="replace") + caplog.text + repr(summary)
+        encoded = base64.b64encode(":".join(nasa.LOGIN).encode()).decode()
+        for secret in (*nasa.LOGIN, encoded, nasa.OAUTH_CODE):
+            assert secret not in text
