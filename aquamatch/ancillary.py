@@ -38,9 +38,12 @@ _REJECTED = (
     "Earthdata rejected the login: check the credentials, and that the OceanData "
     "application is authorized in your Earthdata profile"
 )
+_TEMPORARY = ("network error", "server error")  # start of these reasons
+_MAX_IN_A_ROW = 3  # files that fail so, one after another, before giving up
+_NOT_ANSWERING = "not tried: the server is not answering, run again later"
 _MIN_SIZE = 50 * 1024  # ACOLITE deletes smaller files
 _NETCDF_LOCK = threading.Lock()  # HDF5 is not safe to use from several threads
-_SENSING_START = re.compile(r"_(\d{8}T\d{6})_")
+_SENSING_START = re.compile(r"_MSIL\d[AC]_(\d{8}T\d{6})_")
 
 _VALUES = re.compile(r"\b(default|current) uoz: (\S+) uwv: (\S+) pressure: (\S+)")
 _FAILED = re.compile(r"Downloading file (\S+) failed")
@@ -344,7 +347,8 @@ def download_merra2(
 
     Valid files already there are kept, and with all of them on disk neither
     the network nor the credentials are used. A file that cannot be obtained
-    is reported, never raised. That a file is on disk does not prove ACOLITE
+    is reported, never raised; the rest are not tried when Earthdata rejects
+    the login or the server stops answering. That a file is on disk does not prove ACOLITE
     used it: see :func:`parse_ancillary`.
 
     Returns
@@ -364,14 +368,22 @@ def download_merra2(
     elif missing and credentials is None:
         reasons = ["no Earthdata credentials"] * len(missing)
     else:
-        rejected = threading.Event()
+        lock = threading.Lock()
+        stop = None  # why the files still waiting are not tried
+        in_a_row = 0
 
         def fetch(name: str) -> Optional[str]:
-            if rejected.is_set():
-                return _REJECTED
+            nonlocal stop, in_a_row
+            if stop:
+                return stop
             reason = _fetch(name, _merra2_path(met_dir, name), credentials)
-            if reason == _REJECTED:
-                rejected.set()
+            with lock:
+                temporary = reason is not None and reason.startswith(_TEMPORARY)
+                in_a_row = in_a_row + 1 if temporary else 0
+                if reason == _REJECTED:
+                    stop = _REJECTED
+                elif in_a_row >= _MAX_IN_A_ROW:
+                    stop = stop or _NOT_ANSWERING
             return reason
 
         if missing:

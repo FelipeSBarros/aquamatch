@@ -268,6 +268,7 @@ acolite:
         summary, (row,) = self._run(acolite, tmp_path)
         assert summary["n_success"] == 1
         assert row["ancillary_status"] == "ok"
+        assert row["ancillary_source"] == "GMAO_MERRA2"
         assert (row["uoz"], row["uwv"], row["pressure"]) == ("0.28", "2.31", "1002.1")
 
     def test_file_not_published_with_warn(self, acolite, nasa, tmp_path, caplog):

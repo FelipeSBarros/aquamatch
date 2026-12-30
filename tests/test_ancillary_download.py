@@ -59,7 +59,17 @@ class TestFileNames:
         names = merra2_files([_safe("20240123T134659"), _safe("20200101T100000")])
         assert names == sorted(names) and len(names) == 6
 
-    @pytest.mark.parametrize("name", ["scene.SAFE", _safe("20241323T134659")])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "scene.SAFE",
+            _safe("20241323T134659"),
+            # Name format before December 2016: the first date is not the
+            # acquisition but the creation of the product.
+            "S2A_OPER_PRD_MSIL1C_PDMC_20160102T030405_R024_V20151231T134659_"
+            "20151231T134659.SAFE",
+        ],
+    )
     def test_name_without_a_date_is_skipped_with_a_warning(self, name, caplog):
         assert merra2_files([name]) == []
         assert name in caplog.text
@@ -360,6 +370,24 @@ class TestDownload:
         result = download_merra2(safes, _install(tmp_path) / "acolite", max_workers=1)
         assert len(nasa.attempts) == 1
         assert len(result["failed"]) == result["n_files"] == 30
+
+    @pytest.mark.parametrize("answer", [503, requests.Timeout("x")])
+    def test_server_down_does_not_hold_the_batch(self, nasa, tmp_path, answer):
+        """Every file would wait for its three timeouts: hours in a long batch."""
+        safes = [_safe(f"202401{d:02d}T134659") for d in range(1, 11)]
+        nasa.answers = {name: [answer] for name in merra2_files(safes)}
+        result = download_merra2(safes, _install(tmp_path) / "acolite", max_workers=1)
+        assert len(nasa.attempts) == 3
+        assert len(result["failed"]) == 30
+        assert "not tried" in list(result["failed"].values())[-1]
+
+    def test_isolated_failures_do_not_stop_the_rest(self, nasa, tmp_path):
+        safes = [_safe(f"202401{d:02d}T134659") for d in range(1, 11)]
+        names = merra2_files(safes)
+        nasa.answers = {name: [503] for name in names[::2]}
+        result = download_merra2(safes, _install(tmp_path) / "acolite", max_workers=1)
+        assert len(nasa.attempts) == 30
+        assert list(result["failed"]) == names[::2]
 
     @pytest.mark.parametrize("answer", [None, 401, 404, 500, HTML, "error"])
     def test_nothing_secret_is_logged_or_returned(
