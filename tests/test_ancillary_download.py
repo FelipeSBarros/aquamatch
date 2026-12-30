@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 import pytest
 import requests
 
 from aquamatch.ancillary import (
+    _fetch,
     _is_valid,
     _merra2_path,
     _missing_merra2,
@@ -149,3 +151,82 @@ class TestValidation:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
         assert _missing_merra2(names, tmp_path) == names[1:]
+
+
+NAME = "GMAO_MERRA2.20240123T130000.MET.nc"
+
+
+class TestCredentialsOnTheWire:
+    def test_only_earthdata_login_gets_them(self, nasa, tmp_path):
+        assert _fetch(NAME, tmp_path / NAME, nasa.LOGIN) is None
+        hosts = [(url.split("/")[2], bool(auth)) for url, auth, _ in nasa.requests]
+        assert hosts == [
+            ("oceandata.sci.gsfc.nasa.gov", False),
+            ("urs.earthdata.nasa.gov", True),
+            ("oceandata.sci.gsfc.nasa.gov", False),
+        ]
+        assert all(timeout for *_, timeout in nasa.requests)
+
+    @pytest.mark.parametrize(
+        "login_url",
+        [
+            "https://urs.earthdata.nasa.gov.example.com/oauth/authorize",
+            "https://urs.earthdata.nasa.gov@example.com/oauth/authorize",
+            "https://example.com/oauth/authorize",
+            "http://urs.earthdata.nasa.gov/oauth/authorize",
+            "https://urs.earthdata.nasa.gov:8443/oauth/authorize",
+        ],
+    )
+    def test_any_other_address_does_not(self, nasa, tmp_path, login_url):
+        nasa.login_url = login_url
+        assert _fetch(NAME, tmp_path / NAME, nasa.LOGIN)
+        assert len(nasa.requests) == 2
+        sent = " ".join(str(auth) for _, auth, _ in nasa.requests)
+        assert base64.b64encode(":".join(nasa.LOGIN).encode()).decode() not in sent
+
+    @pytest.mark.parametrize("entry", ["default", "machine oceandata.sci.gsfc.nasa.gov"])
+    def test_netrc_is_not_used_behind_our_back(
+        self, nasa, tmp_path, monkeypatch, entry
+    ):
+        netrc = tmp_path / "netrc"
+        netrc.write_text(f"{entry} login other password other\n")
+        netrc.chmod(0o600)
+        monkeypatch.setenv("NETRC", str(netrc))
+        assert _fetch(NAME, tmp_path / NAME, nasa.LOGIN) is None
+        assert [bool(auth) for _, auth, _ in nasa.requests] == [False, True, False]
+
+
+class TestStore:
+    def test_file_is_complete_and_alone(self, nasa, tmp_path):
+        path = tmp_path / "met" / "2024" / "023" / NAME
+        assert _fetch(NAME, path, nasa.LOGIN) is None
+        assert path.read_bytes() == nasa.content
+        assert list(path.parent.iterdir()) == [path]
+
+    @pytest.mark.parametrize("case", ["login page", "small", "truncated"])
+    def test_invalid_content_leaves_nothing(self, nasa, tmp_path, case):
+        content = {
+            "login page": HTML, "small": b"x", "truncated": nasa.content[:-1000]
+        }[case]
+        nasa.answers[NAME] = [content]
+        path = tmp_path / "met" / NAME
+        assert "NetCDF" in _fetch(NAME, path, nasa.LOGIN)
+        assert list(path.parent.iterdir()) == []
+
+    def test_invalid_file_is_replaced(self, nasa, tmp_path):
+        path = tmp_path / NAME
+        path.write_bytes(HTML)
+        assert _fetch(NAME, path, nasa.LOGIN) is None
+        assert path.read_bytes() == nasa.content
+
+    def test_valid_file_is_not_replaced(self, nasa, tmp_path):
+        """Another process may have written it in the meantime."""
+        path = tmp_path / NAME
+        path.write_bytes(nasa.content)
+        inode = path.stat().st_ino
+        assert _fetch(NAME, path, nasa.LOGIN) is None
+        assert path.stat().st_ino == inode
+
+    def test_folder_that_cannot_be_written(self, nasa, tmp_path):
+        (tmp_path / "met").write_text("a file, not a folder")
+        assert "write" in _fetch(NAME, tmp_path / "met" / NAME, nasa.LOGIN)

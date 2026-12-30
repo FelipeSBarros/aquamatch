@@ -15,16 +15,22 @@ import netrc
 import os
 import re
 import threading
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
+from urllib.parse import urlparse
 
 import netCDF4
+import requests
 
 logger = logging.getLogger(__name__)
 
 VALID_ON_FAILURE = {"warn", "error"}
 
+_OCEANDATA_URL = "https://oceandata.sci.gsfc.nasa.gov/getfile/"
+_LOGIN_HOST = "urs.earthdata.nasa.gov"
+_TIMEOUT = 90  # seconds
 _MIN_SIZE = 50 * 1024  # ACOLITE deletes smaller files
 _NETCDF_LOCK = threading.Lock()  # HDF5 is not safe to use from several threads
 _SENSING_START = re.compile(r"_(\d{8}T\d{6})_")
@@ -230,3 +236,54 @@ def _is_valid(path: Path) -> bool:
 def _missing_merra2(names: Iterable[str], met_dir: Path) -> list[str]:
     """The files that are not in ``met_dir``, or are there but not valid."""
     return [n for n in names if not _is_valid(_merra2_path(met_dir, n))]
+
+
+class _EarthdataSession(requests.Session):
+    """Gives the credentials to Earthdata Login over HTTPS and to no one else,
+    whatever the redirects and the netrc file say."""
+
+    def __init__(self, credentials: tuple[str, str]):
+        super().__init__()
+        self._credentials = tuple(c.encode() for c in credentials)
+
+    def rebuild_auth(self, prepared_request, response):
+        prepared_request.headers.pop("Authorization", None)
+        url = urlparse(prepared_request.url)
+        if (url.scheme, url.hostname, url.port or 443) == ("https", _LOGIN_HOST, 443):
+            prepared_request.prepare_auth(self._credentials)
+
+
+def _fetch(name: str, path: Path, credentials: tuple[str, str]) -> Optional[str]:
+    """Download a file to ``path``. Returns ``None``, or why it failed.
+
+    The reasons never include the URL or the message of ``requests``: during
+    the login they carry temporary codes."""
+    with _EarthdataSession(credentials) as session:
+        # An explicit auth that does nothing: without it requests would look
+        # for the host in the netrc file.
+        r = session.get(_OCEANDATA_URL + name, auth=lambda r: r, timeout=_TIMEOUT)
+    if not r.ok:
+        return f"HTTP {r.status_code}"
+    return _store(r.content, path)
+
+
+def _store(content: bytes, path: Path) -> Optional[str]:
+    """Write a downloaded file. ``path`` never holds a partial or invalid file."""
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.part")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            temporary.write_bytes(content)
+            if not _is_valid(temporary):
+                return (
+                    "the answer is not a valid NetCDF file (a login page?): check "
+                    "the credentials, and that the OceanData application is "
+                    "authorized in your Earthdata profile"
+                )
+            if not _is_valid(path):
+                os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError as exc:
+        return f"cannot write in {path.parent} ({type(exc).__name__})"
+    return None

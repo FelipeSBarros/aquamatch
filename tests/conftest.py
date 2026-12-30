@@ -149,3 +149,77 @@ def _netcdf_bytes(tmp_path: Path) -> bytes:
     content = path.read_bytes()
     path.unlink()
     return content
+
+
+class FakeNasa:
+    """OceanData and Earthdata Login, below ``requests``: its real redirects
+    and headers are exercised.
+
+    ``answers`` maps a file name to the list of answers to give, one per
+    attempt (the last one is repeated): an HTTP status, the bytes of a 200
+    answer or an exception. The default is a valid NetCDF.
+    """
+
+    LOGIN = ("the-user", "the-password")
+    OAUTH_CODE = "temporary-code"
+    login_url = "https://urs.earthdata.nasa.gov/oauth/authorize"
+
+    def __init__(self, content: bytes):
+        self.content = content
+        self.answers: dict = {}
+        self.requests: list = []  # (url, Authorization header, timeout)
+        self.attempts: dict = {}
+
+    def send(self, adapter, request, **kwargs):
+        import base64
+        from urllib.parse import parse_qs, urlparse
+
+        auth = request.headers.get("Authorization")
+        self.requests.append((request.url, auth, kwargs.get("timeout")))
+        url = urlparse(request.url)
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path.startswith("/getfile/") and "code" not in query:
+            name = url.path.rsplit("/", 1)[1]
+            self.attempts[name] = self.attempts.get(name, 0) + 1
+            return self._answer(request, 302, to=f"{self.login_url}?state={name}")
+        if url.path == "/oauth/authorize":
+            expected = base64.b64encode(":".join(self.LOGIN).encode()).decode()
+            if auth != f"Basic {expected}":
+                return self._answer(request, 401)
+            return self._answer(
+                request,
+                302,
+                to="https://oceandata.sci.gsfc.nasa.gov/getfile/"
+                f"{query['state']}?code={self.OAUTH_CODE}",
+            )
+        name = url.path.rsplit("/", 1)[1]
+        answers = self.answers.get(name, [self.content])
+        answer = answers[min(self.attempts[name], len(answers)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            return self._answer(request, answer)
+        return self._answer(request, 200, answer)
+
+    @staticmethod
+    def _answer(request, status, content=b"", to=None):
+        import io
+
+        import requests
+
+        r = requests.Response()
+        r.status_code, r.url, r.request = status, request.url, request
+        r.raw = io.BytesIO(content)
+        if to:
+            r.headers["Location"] = to
+        return r
+
+
+@pytest.fixture
+def nasa(monkeypatch, tmp_path, _no_real_http):
+    fake = FakeNasa(_netcdf_bytes(tmp_path))
+    monkeypatch.setattr(
+        "requests.adapters.HTTPAdapter.send",
+        lambda self, request, **kw: fake.send(self, request, **kw),
+    )
+    return fake
