@@ -483,19 +483,73 @@ data/acolite_output/
 
 #### Ancillary data
 
-With `radcor.ancillary_data: true`, ACOLITE uses the ozone, water vapour and pressure of each scene date (GMAO MERRA-2), downloaded with NASA Earthdata credentials.
+With `radcor.ancillary_data: true`, ACOLITE uses the ozone, water vapour and pressure of each scene date (GMAO MERRA-2). AquaMatch downloads those files from NASA OceanData before the batch and leaves them where ACOLITE looks for them first.
 
-With `radcor.ancillary_download: true` (default), AquaMatch downloads those files before the batch, once for all resolutions and only for the scenes still to be processed. They go to the data folder of the ACOLITE installation (`met_dir` in its `config/config.txt`), where ACOLITE looks for them first, so they are kept and reused by any other project. The hours are taken from the scene names, so it works anywhere in the world. When every file is already there, neither the network nor the credentials are needed. A file that cannot be obtained is reported with the reason and the batch goes on: ACOLITE then makes its own attempt. MERRA-2 is published with a delay, so the files of very recent dates may not exist yet. `AcoliteConfig.run()` (a single scene, without batch) does not download; call `aquamatch.ancillary.download_merra2()` first.
+**Before the first run:** create a [NASA Earthdata](https://urs.earthdata.nasa.gov) account, authorize the OceanData application in your Earthdata profile, and set the credentials as shown in [Environment Setup](#environment-setup). With the YAML pipeline or `run_acolite_pipeline()` nothing else is needed.
+
+```yaml
+acolite:
+  radcor:
+    ancillary_data: true          # use the values of each scene date
+    ancillary_download: true      # download the files before the batch (default)
+    ancillary_on_failure: warn    # warn | error, see below
+```
+
+The same options in Python:
+
+```python
+from aquamatch import run_acolite_pipeline
+from aquamatch.acolite_spec import AcoliteConfig, IOConfig, RadCorConfig
+
+run_acolite_pipeline(
+    safe_dir="data/sentinel_downloads",
+    output="data/acolite_output",
+    acolite_config=AcoliteConfig(
+        acolite_executable="/path/to/acolite",
+        io=IOConfig(inputfile="", output="data/acolite_output"),
+        radcor=RadCorConfig(ancillary_download=True, ancillary_on_failure="error"),
+    ),
+)
+```
+
+- **What is downloaded:** three hourly files per acquisition, about 3 MB each. The hours are taken from the scene names, so it works anywhere in the world. It is done once for all resolutions, and only for the scenes still to be processed.
+- **Where:** the data folder of the ACOLITE installation (`met_dir` in its `config/config.txt`), in `{year}/{day of year}/`. The files are kept and reused by any other project. When all of them are there, neither the network nor the credentials are used.
+- **Checks:** a file that is truncated, or is a login page instead of data, is never left in that folder, and one found there is downloaded again.
+- **Failures:** a file that cannot be obtained is reported with the reason and the batch goes on. ACOLITE then makes its own attempt.
+
+| Reason reported | What to do |
+|-----------------|------------|
+| Earthdata rejected the login, or the answer is not a valid NetCDF file | Check the credentials and the authorization of the OceanData application |
+| Not on the server (HTTP 404) | Expected for recent dates: MERRA-2 is published with a delay. Run again later |
+| Network or server error | Already retried three times. After three files in a row the rest are not tried. Run again later |
+| The data folder of ACOLITE was not found | Check `acolite_executable` |
+| Cannot write in the folder | Check the permissions of the ACOLITE folder |
+
+The download can also be called on its own, for example to get the files in advance or before `AcoliteConfig.run()` (a single scene without batch), which does not download them:
+
+```python
+from pathlib import Path
+from aquamatch.ancillary import download_merra2
+
+result = download_merra2(
+    sorted(Path("data/sentinel_downloads").rglob("*.SAFE")),
+    acolite_executable="/path/to/acolite",
+)
+# {"met_dir": Path(".../data/MET"), "n_files": 6, "existing": 3, "downloaded": 2,
+#  "failed": {"GMAO_MERRA2.20240123T150000.MET.nc": "not on the server (HTTP 404), ..."}}
+```
 
 If the files are missing, ACOLITE goes on with its default values and still ends successfully. AquaMatch therefore checks before the batch that credentials exist (unless the files are on disk), reads from each ACOLITE log the values actually used, and writes them to `scenes_index.csv`:
 
 | Column | Content |
 |--------|---------|
 | `ancillary_status` | `ok`, `partial` (some defaults), `default` (requested but not obtained), `not_requested` or `unknown` (no log) |
-| `ancillary_source` | Dataset read, e.g. `GMAO_MERRA2` (empty when ACOLITE does not log it, e.g. for files it already had) |
+| `ancillary_source` | Dataset read, e.g. `GMAO_MERRA2` (empty when ACOLITE does not log it) |
 | `uoz`, `uwv`, `pressure` | Values used (cm-atm, g/cm², hPa) |
 
 `radcor.ancillary_on_failure` chooses what to do with a scene that used defaults: `warn` (default) keeps it with a visible warning, and `error` marks it as failed, reprocesses it on the next run and stops before the batch when files are missing and there are no credentials.
+
+Scenes already processed with default values are not redone in `warn` mode. To redo them once the files can be downloaded, run with `ancillary_on_failure: error`, which only reprocesses those, or with `--force`, which reprocesses all.
 
 Since 0.2.0 only settings keys that exist in ACOLITE are written (e.g. `atmospheric_correction_method`, `dsf_residual_glint_correction`, `dsf_min_tile_cover`, `l2w_mask_negative_rhow`). Older YAML keys that never reached ACOLITE (`dsf_path_reflectance`, `glint_threshold`, `glint_mask_rhos`, `l2w_mask_water_expr`, `output_rhos`, `export_geotiff`, `map_rgb_maxrange`) are accepted with a deprecation warning and ignored, `l2w_mask_negative_rhos` is renamed, and `l2w_export_geotiff: true` becomes `formats: [netcdf, geotiff]`.
 
