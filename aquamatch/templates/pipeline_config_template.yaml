@@ -55,7 +55,7 @@ download:
   # all       — download every scene found across all buckets.
   strategy: best
   
-  # Maximum number of scenes to download per field date.
+  # Maximum number of scenes to download per field date and Sentinel-2 tile.
   # Ignored when strategy is "all".
   max_per_date: 1
   
@@ -64,6 +64,20 @@ download:
   # Set to null to apply no additional filter.
   max_cloud_cover: null
   download_scl: true                # Also download SCL asset (recommended)
+
+# =============================================================================
+# Audit of the catalog and the downloads (runs after step 3)
+# =============================================================================
+# Writes to output_dir:
+#   temporal_opportunity.csv / .png — share of field dates with a scene
+#   downloads_audit.csv — integrity of each scene against its manifest.safe;
+#                         "selected" marks the scenes asked for in "download"
+#   run_config.yaml, run_info.json — this configuration and the versions
+audit:
+  enabled: false
+  output_dir: data/audit
+  max_delta_days: null              # null = sentinel.time_delta
+  verify_checksum: false            # Also verify checksums (reads every file)
 
 # =============================================================================
 # Step 4 — Atmospheric correction (ACOLITE)
@@ -104,8 +118,17 @@ acolite:
     # (ACOLITE dsf_min_tile_cover)
     dsf_minimum_tile_cover: 0.10
 
-    # Use ancillary data (ozone, water vapour, pressure) from GMAO MERRA-2
+    # Use ancillary data (ozone, water vapour, pressure) from GMAO MERRA-2.
+    # ACOLITE needs Earthdata credentials to download them: set EARTHDATA_u
+    # and EARTHDATA_p in the .env (exactly this case), or a netrc entry for
+    # machine "earthdata". The values used are written to scenes_index.csv.
     ancillary_data: true
+
+    # If ACOLITE cannot get them it silently uses the default values below.
+    # warn  — keep the scene and warn (ancillary_status in scenes_index.csv)
+    # error — mark the scene as failed and reprocess it on the next run; also
+    #         stops before the batch when there are no Earthdata credentials
+    ancillary_on_failure: warn
 
     # Fallback values used when ancillary_data is false
     # (ACOLITE uoz_default, uwv_default, pressure_default)
@@ -248,14 +271,20 @@ acolite:
 
   datacube:
     enabled: false
+    # Writes one datacube per tile and resolution, next to this path:
+    # l2w_datacube_21HVD_res20.zarr. Needs 'netcdf' in output_format.formats.
+    # Scenes marked as error in scenes_index.csv are left out.
     output_path: data/l2w_datacube.zarr
+    # null = every L2W variable. S2A, S2B and S2C name some products after
+    # different wavelengths (e.g. Rrs_443 / Rrs_442): list both.
     variables: null
-    # One datacube per resolution ({stem}_res{r}.zarr) when s2_target_res is
-    # a list. Requires 'netcdf' in output_format.formats.
-    target_crs: "EPSG:4326"
-    # null = follow s2_target_res (e.g. 20 m ~ 0.00018 deg in EPSG:4326, or
-    # 20 in a projected CRS such as EPSG:32721); a number forces the spacing.
+    # null = native UTM grid of the tile, without resampling (recommended).
+    # Another CRS (e.g. "EPSG:4326") resamples every scene to one fixed grid.
+    target_crs: null
+    # null = pixel size of the scenes; a number, in the units of target_crs,
+    # forces the spacing.
     target_resolution: null
+    # true = replace the scenes already stored; false = skip them
     overwrite_date: false
     zarr_chunks:
       time: 1

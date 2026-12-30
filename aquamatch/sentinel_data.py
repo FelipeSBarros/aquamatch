@@ -2,8 +2,6 @@ import argparse
 import json
 import logging
 import os
-import re
-from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -15,14 +13,17 @@ from pystac_client import Client
 from sentinelhub import CRS, BBox, DataCollection, SHConfig, SentinelHubCatalog
 
 from aquamatch.credentials import SentinelCredentials
+from aquamatch.scenes import (
+    SCL_SUBDIR,
+    _tile_from_scene_id,
+    get_download_status,
+    get_scl_path,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 earthsearch_catalog_url = "https://earth-search.aws.element84.com/v1"
-
-# Subdirectory name used for all SCL GeoTIFF files under the download root.
-SCL_SUBDIR = "scl"
 
 
 def _build_sh_catalog(creds: SentinelCredentials) -> SentinelHubCatalog:
@@ -72,34 +73,6 @@ def build_clients(credentials: Optional[SentinelCredentials] = None):
 
 
 catalog, client, s3 = build_clients()
-
-
-def _tile_from_scene_id(scene_id: str) -> str | None:
-    """
-    Extract the 5-character MGRS tile code from a Sentinel-2 scene ID or href.
-
-    Two formats are supported:
-
-    Pattern 1 — ``_T21HUD_`` style, used in L1C/L2A product IDs and SAFE paths:
-        ``S2A_MSIL1C_20170713T135111_N0500_R024_T21HUD_20230919T094731``
-
-    Pattern 2 — ``/21/H/UD/`` style, used in EarthSearch S3 asset hrefs:
-        ``https://sentinel-cogs.s3.us-west-2.amazonaws.com/.../21/H/UD/2020/5/.../SCL.tif``
-
-    Returns the 5-character tile string (e.g. ``'21HUD'``), or ``None``
-    if no match is found.
-    """
-    # Pattern 1: _T21HUD_ style (scene IDs, SAFE paths)
-    match = re.search(r"_T([0-9]{2}[A-Z]{3})(?:_|\.SAFE|$)", scene_id)
-    if match:
-        return match.group(1)
-
-    # Pattern 2: /21/H/UD/ style (EarthSearch S3 hrefs)
-    match = re.search(r"/(\d{2})/([A-Z])/([A-Z]{2})/", scene_id)
-    if match:
-        return match.group(1) + match.group(2) + match.group(3)
-
-    return None
 
 
 def _temporal_bucket(acquisition_date: str, field_date: str) -> str:
@@ -205,12 +178,13 @@ def search_images(
             f"  Buscando L2A correspondente para {item_id} ({acquisition_date})"
         )
 
+        # No cloud filter here: L1C and L2A report different cloud covers, and
+        # filtering again would drop the SCL of a scene already accepted.
         l2a_results = list(
             _client.search(
                 collections=["sentinel-2-l2a"],
                 bbox=bbox_geometry,
                 datetime=f"{acquisition_date}/{acquisition_date}",
-                query={"eo:cloud_cover": {"lt": cloud_cover}},
             ).items()
         )
 
@@ -257,11 +231,15 @@ def build_catalog(
 
     Catalog schema
     --------------
-    Each entry in the output list corresponds to one unique field date / location
-    combination and has the form::
+    One entry per field date in *csv_file*, including the dates without any
+    scene (their buckets are empty), so that availability can be computed
+    over all the dates searched::
 
         {
             "field_date": "YYYY-MM-DD",
+            "locations": [
+                {"s2_tile": "21HVD", "longitud": -56.5, "latitud": -32.85}, ...
+            ],                                   # s2_tile is None if unknown
             "images_found": {
                 "same_day":  [ <image>, ... ],   # delta_days == 0
                 "previous":  [ <image>, ... ],   # acquired before field date
@@ -321,12 +299,23 @@ def build_catalog(
         ].drop_duplicates()
 
     # date → {scene_id → img}  (deduplication layer, same as before)
-    scenes_by_date: dict[str, dict] = defaultdict(dict)
+    scenes_by_date: dict[str, dict] = {}
+    locations_by_date: dict[str, list[dict]] = {}
 
     for idx, row in unique_dates_places.iterrows():
         field_date = row["date"]
         expected_tile = row["s2_tile"] if filter_by_tile else None
         bbox_geometry = create_bbox_from_point(row["longitud"], row["latitud"])
+
+        # Registered before searching: a date without scenes stays in the catalog.
+        scenes_by_date.setdefault(field_date, {})
+        locations_by_date.setdefault(field_date, []).append(
+            {
+                "s2_tile": None if pd.isna(expected_tile) else str(expected_tile),
+                "longitud": float(row["longitud"]),
+                "latitud": float(row["latitud"]),
+            }
+        )
 
         logger.info(
             f"Processando data {field_date} | lon={row['longitud']} lat={row['latitud']}"
@@ -372,7 +361,11 @@ def build_catalog(
                             f"{scene_id} — discarding SCL asset."
                         )
                 else:
-                    matched_scl = scl_hrefs[0]
+                    scene_tile = _tile_from_scene_id(scene_id)
+                    matched_scl = next(
+                        (h for h in scl_hrefs if _tile_from_scene_id(h) == scene_tile),
+                        scl_hrefs[0],
+                    )
             else:
                 matched_scl = None
             img = {**img, "l2a_scl": matched_scl}
@@ -406,6 +399,7 @@ def build_catalog(
         catalog_data.append(
             {
                 "field_date": field_date,
+                "locations": locations_by_date[field_date],
                 "images_found": buckets,
             }
         )
@@ -415,6 +409,7 @@ def build_catalog(
         json.dump(catalog_data, f, indent=2)
 
     n_dates = len(catalog_data)
+    n_empty = sum(1 for e in catalog_data if not any(e["images_found"].values()))
     n_images = sum(
         len(e["images_found"]["same_day"])
         + len(e["images_found"]["previous"])
@@ -423,7 +418,8 @@ def build_catalog(
     )
     logger.info(
         f"Catálogo salvo em {output_json} "
-        f"({n_dates} datas processadas, {n_images} cenas no total)"
+        f"({n_dates} datas processadas, {n_empty} sem cenas, "
+        f"{n_images} cenas no total)"
     )
 
 
@@ -431,12 +427,21 @@ def download_product(bucket, product: str, output_dir: Path):
     """
     Baixa todos os arquivos de um produto Sentinel do bucket S3.
 
+    Chaves terminadas em ``/`` são marcadores de pasta, não arquivos, e são
+    ignoradas. Um arquivo vazio no lugar de uma pasta (deixado pelo AquaMatch
+    <= 0.2.0) é removido, e um arquivo local com tamanho diferente do objeto
+    remoto é baixado de novo.
+
     Args:
         bucket: boto3 Bucket resource object
         product: S3 prefix path to the product
         output_dir: local directory to save downloaded files
     """
-    files = list(bucket.objects.filter(Prefix=product))
+    files = [
+        obj
+        for obj in bucket.objects.filter(Prefix=product)
+        if not obj.key.endswith("/")
+    ]
 
     if not files:
         raise FileNotFoundError(f"Nenhum arquivo encontrado para o produto: {product}")
@@ -445,10 +450,14 @@ def download_product(bucket, product: str, output_dir: Path):
 
     for obj in files:
         local_file = output_dir / obj.key
-        if local_file.exists():
+        if local_file.is_file() and local_file.stat().st_size == obj.size:
             logger.info(f"Já existe: {local_file}")
             continue
 
+        for parent in (output_dir / p for p in Path(obj.key).parents):
+            if parent.is_file() and parent.stat().st_size == 0:
+                logger.warning(f"Removendo arquivo vazio no lugar da pasta: {parent}")
+                parent.unlink()
         os.makedirs(local_file.parent, exist_ok=True)
 
         try:
@@ -489,67 +498,6 @@ def download_scl_asset(output_dir: Path, id: str, scl_asset_href: str) -> Path:
     return scl_path
 
 
-def get_scl_path(product_id: str, output_dir: Path) -> Path:
-    """
-    Returns the expected local path for an SCL file given a product ID
-    and the root download directory.
-
-    This is the single source of truth for SCL path resolution —
-    used by both get_download_status() and resolve_scl_path().
-
-    Args:
-        product_id: product identifier (with or without .SAFE extension)
-        output_dir: root download directory
-
-    Returns:
-        Expected Path to the SCL GeoTIFF (may or may not exist yet).
-    """
-    product_core_id = product_id.split(".")[0]
-    return Path(output_dir) / SCL_SUBDIR / f"{product_core_id}_SCL.tif"
-
-
-def get_download_status(product_id: str, output_dir: Path, download_scl: bool) -> dict:
-    """
-    Retorna o status de download para SAFE e SCL (se aplicável).
-
-    SCL files are expected under ``{output_dir}/scl/`` (see SCL_SUBDIR).
-
-    Returns:
-        dict: {
-            'safe_exists': bool,
-            'scl_exists': bool (or None if download_scl=False),
-            'all_downloaded': bool  # True if everything needed is already present
-        }
-    """
-    # Verifica SAFE — pastas .SAFE são baixadas aninhadas sob o prefixo
-    # completo da chave S3 (ex.: Sentinel-2/MSI/{L1C|L1C_N0500}/{YYYY}/{MM}/{DD}/
-    # {scene}.SAFE), e o segmento de baseline (L1C vs L1C_N0500) não é
-    # derivável de forma confiável a partir do href do catálogo — por isso
-    # buscamos por nome em vez de reconstruir o caminho.
-    product_core_id = product_id.split(".")[0]
-    safe_matches = list(Path(output_dir).rglob(f"{product_core_id}.SAFE"))
-    safe_exists = any(
-        m.is_file() or (m.is_dir() and any(m.iterdir())) for m in safe_matches
-    )
-
-    # Verifica SCL apenas se necessário
-    scl_exists = None
-    if download_scl:
-        scl_path = get_scl_path(product_id, output_dir)
-        scl_exists = scl_path.exists()
-
-    if download_scl:
-        all_downloaded = safe_exists and scl_exists
-    else:
-        all_downloaded = safe_exists
-
-    return {
-        "safe_exists": safe_exists,
-        "scl_exists": scl_exists,
-        "all_downloaded": all_downloaded,
-    }
-
-
 def _select_scenes(
     images_found: "dict | list",
     strategy: str = "best",
@@ -557,7 +505,41 @@ def _select_scenes(
     max_cloud_cover: "float | None" = None,
 ) -> list[dict]:
     """
-    Select scenes to download from an ``images_found`` entry.
+    Select the scenes to download from an ``images_found`` entry.
+
+    The strategy and ``max_per_date`` are applied separately to each
+    Sentinel-2 tile, so that a field date with stations in two tiles gets
+    scenes of both. Scenes whose tile cannot be read from their identifier
+    form one group. See :func:`_select_scenes_one_tile` for the parameters.
+    """
+    if isinstance(images_found, list):
+        groups: dict = {}
+        for img in images_found:
+            groups.setdefault(_tile_from_scene_id(img.get("id", "")), []).append(img)
+    else:
+        groups = {}
+        for bucket in _empty_buckets():
+            for img in images_found.get(bucket, []):
+                tile = _tile_from_scene_id(img.get("id", ""))
+                groups.setdefault(tile, _empty_buckets())[bucket].append(img)
+
+    return [
+        img
+        for group in groups.values()
+        for img in _select_scenes_one_tile(
+            group, strategy, max_per_date, max_cloud_cover
+        )
+    ]
+
+
+def _select_scenes_one_tile(
+    images_found: "dict | list",
+    strategy: str = "best",
+    max_per_date: int = 1,
+    max_cloud_cover: "float | None" = None,
+) -> list[dict]:
+    """
+    Select the scenes of a single tile.
 
     Parameters
     ----------
@@ -685,6 +667,7 @@ def run_download(
         "already_downloaded": 0,
         "safe_downloaded": 0,
         "scl_downloaded": 0,
+        "scl_unavailable": 0,
         "errors": 0,
         "skipped_no_need": 0,
     }
@@ -726,7 +709,10 @@ def run_download(
                 else:
                     logger.info(f"✓ SAFE já existe: {product_id}")
 
-                if download_scl and not status["scl_exists"]:
+                if download_scl and not status["scl_exists"] and not img.get("l2a_scl"):
+                    stats["scl_unavailable"] += 1
+                    logger.warning(f"  SCL não disponível no catálogo: {product_id}")
+                elif download_scl and not status["scl_exists"]:
                     logger.info(f"  Baixando SCL para {product_core_id}...")
                     scl_path = download_scl_asset(
                         output_dir, product_core_id, img["l2a_scl"]
@@ -752,6 +738,7 @@ def run_download(
     logger.info(f"Já baixados: {stats['already_downloaded']}")
     logger.info(f"SAFE baixados: {stats['safe_downloaded']}")
     logger.info(f"SCL baixados: {stats['scl_downloaded']}")
+    logger.info(f"SCL não disponíveis no catálogo: {stats['scl_unavailable']}")
     logger.info(f"Erros: {stats['errors']}")
     logger.info("=" * 50)
     return stats
@@ -800,7 +787,7 @@ def run_sentinel_pipeline(
         One of ``"best"``, ``"all"``, ``"same_day"``, ``"previous"``,
         ``"posterior"``.  Defaults to ``"best"``.
     max_per_date:
-        Maximum number of scenes to download per field date.
+        Maximum number of scenes to download per field date and tile.
         Ignored when ``strategy="all"``.  Defaults to ``1``.
     max_cloud_cover:
         Optional secondary cloud cover ceiling applied at download time.
@@ -973,7 +960,8 @@ def _build_sentinel_parser() -> argparse.ArgumentParser:
         "--max-per-date",
         type=int,
         default=1,
-        help="Maximum number of scenes to download per field date (ignored for 'all').",
+        help="Maximum number of scenes to download per field date and tile "
+        "(ignored for 'all').",
     )
     parser.add_argument(
         "--max-cloud-cover",

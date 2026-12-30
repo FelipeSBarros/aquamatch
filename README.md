@@ -34,7 +34,7 @@ flowchart TD
     STEP3["<b>Step 3 — Download imagery</b><br/>run_sentinel_pipeline(mode='download')<br/><i>SAFE products + SCL assets via S3</i>"]:::step
     SAFE["*.SAFE folders"]:::artifact
     SCLTIF["scl/*.tif"]:::artifact
-    AUDIT["audit_downloads()<br/><i>SAFE/SCL completeness report</i>"]:::utility
+    AUDIT["audit_downloads()<br/><i>SAFE integrity (manifest) and SCL report</i>"]:::utility
 
     CATALOG --> STEP3
     DATASPACE --> STEP3
@@ -51,7 +51,7 @@ flowchart TD
     SCLMASK -.->|clip| STEP4
 
     L2W["L2W products (.nc and/or .tif)<br/>Rrs, rhow, turbidity, SPM, chl-a, NDCI…<br/>res10/ res20/ + scenes_index.csv"]:::product
-    DCUBE["Datacube<br/>Zarr / COG"]:::product
+    DCUBE["Datacube<br/>Zarr per tile and resolution"]:::product
     POLY["water_polygons.gpkg"]:::product
 
     STEP4 --> L2W
@@ -71,7 +71,7 @@ flowchart TD
         direction LR
         GEN["--generate<br/><i>write YAML template</i>"]:::config
         STEP5["<b>Step 5 — Pipeline config</b><br/><i>YAML-driven, one file per campaign</i>"]:::config
-        RUN["--run<br/><i>execute Steps 1–4</i>"]:::config
+        RUN["--run<br/><i>execute Steps 1–4,<br/>optional audit reports</i>"]:::config
         GEN --> STEP5 --> RUN
     end
 
@@ -129,7 +129,13 @@ SH_CLIENT_ID=your_sentinelhub_client_id    # SentinelHub
 SH_CLIENT_SECRET=your_sentinelhub_client_secret    # SentinelHub
 DATASPACE_ACCESS_KEY=your_copernicus_dataspace_access_key
 DATASPACE_SECRET_KEY=your_copernicus_dataspace_secret_key
+EARTHDATA_u=your_nasa_earthdata_user    # ACOLITE ancillary data (exactly this case)
+EARTHDATA_p=your_nasa_earthdata_password
 ```
+
+`EARTHDATA_u` and `EARTHDATA_p` are read by ACOLITE itself, to download the ozone, water vapour and pressure of each scene date ([see "Ancillary data"](#ancillary-data)). A netrc entry for machine `earthdata` or ACOLITE's own `config/credentials.txt` also work.
+
+The `.env` is searched from the folder where you run AquaMatch upwards. The one found from the package folder (AquaMatch's own `.env` in an editable install) only fills in the variables still missing. Variables already set in the shell always win.
 
 ---
 
@@ -270,12 +276,13 @@ run_sentinel_pipeline(
 )
 ```
 
-The result is a `sentinel_catalog.json` file listing matched scenes per field date. Scenes are grouped into three temporal buckets relative to the field date — `same_day`, `previous` (acquired before), and `posterior` (acquired after) — each sorted by `delta_days` then `cloud_cover` ascending so the best candidate is always `bucket[0]`:
+The result is a `sentinel_catalog.json` file listing matched scenes per field date. Scenes are grouped into three temporal buckets relative to the field date — `same_day`, `previous` (acquired before), and `posterior` (acquired after) — each sorted by `delta_days` then `cloud_cover` ascending so the best candidate is always `bucket[0]`. Every field date searched has an entry, also when no scene was found (its three buckets are empty), and `locations` lists the tiles and coordinates searched for that date:
 
 ```json
 [
   {
     "field_date": "2025-11-05",
+    "locations": [{"s2_tile": "21HVD", "longitud": -56.5, "latitud": -32.85}],
     "images_found": {
       "same_day": [],
       "previous": [
@@ -294,6 +301,8 @@ The result is a `sentinel_catalog.json` file listing matched scenes per field da
 ]
 ```
 
+> Catalogs built by AquaMatch ≤ 0.2.0 leave out the field dates without scenes, so any availability computed from them is overestimated. `analyze_temporal_opportunity` warns when it reads one: rebuild the catalog.
+
 **CLI equivalent:**
 
 ```bash
@@ -307,13 +316,13 @@ python aquamatch/sentinel_data.py --mode catalog \
 
 ### Step 3 — Download imagery
 
-Download the SAFE products and SCL assets listed in the catalogue. Any scenes that have already been downloaded are skipped automatically.
+Download the SAFE products and SCL assets listed in the catalogue. Scenes already complete on disk are skipped. A `.SAFE` counts as complete when every file listed in its `manifest.safe` is present with the declared size, so an empty or interrupted download is resumed on the next run: only the missing or truncated files are downloaded. Scenes whose catalog entry has no SCL are counted as `scl_unavailable`, not as errors.
 
-The `strategy` parameter controls which scenes are downloaded per field date:
+The `strategy` parameter controls which scenes are downloaded per field date and Sentinel-2 tile (a date with stations in two tiles gets scenes of both):
 
 | Strategy | Behaviour |
 |----------|-----------|
-| `best` (default) | Prefer `same_day`, fall back to `previous`, then `posterior`. Picks up to `max_per_date` scenes. |
+| `best` (default) | Prefer `same_day`, fall back to `previous`, then `posterior`. Picks up to `max_per_date` scenes per tile. |
 | `same_day` | Only download scenes acquired on the exact field date. |
 | `previous` | Prefer `same_day`, fall back to `previous` only. Never uses `posterior`. |
 | `posterior` | Prefer `same_day`, fall back to `posterior` only. Never uses `previous`. |
@@ -322,7 +331,7 @@ The `strategy` parameter controls which scenes are downloaded per field date:
 ```python
 from aquamatch import run_sentinel_pipeline
 
-# Download best matching scene per date (default)
+# Download best matching scene per date and tile (default)
 run_sentinel_pipeline(
     strategy="best",
     max_per_date=1,
@@ -330,7 +339,7 @@ run_sentinel_pipeline(
     mode="download",
 )
 
-# Download only same-day scenes, up to 2 per date, cloud cover ≤ 15 %
+# Download only same-day scenes, up to 2 per date and tile, cloud cover ≤ 15 %
 run_sentinel_pipeline(
     strategy="same_day",
     max_per_date=2,
@@ -434,9 +443,31 @@ result = run_acolite_pipeline(
 
 The L2W products are chosen with `l2w.l2w_parameters`. The YAML template lists every product available for Sentinel-2 MSI (reflectances `Rrs_*`, `rhow_*`, `rhos_*`; turbidity/SPM; chlorophyll-a band-ratio and red-edge algorithms; indices such as `ndci`, `fai`, `ndvi`): delete the ones you do not need. Every name is validated against `config/parameter_labels.txt` of the configured ACOLITE installation (or a bundled snapshot when it cannot be found) when the YAML is loaded and before `run_batch`, so a misspelled or unsupported product stops the run with a list of close valid names instead of being silently skipped by ACOLITE. Products that are valid but could not be computed for a scene are read from the ACOLITE log and reported as `l2w_not_computed` in the results and in `scenes_index.csv`.
 
-`s2.s2_target_res` accepts one resolution (10, 20 or 60 m) or a list such as `[10, 20]`. With a list, ACOLITE runs once per resolution and each run writes to `{output}/res{r}/{SAFE}/`; `skip_existing` is checked per resolution, and the datacube step builds one Zarr per resolution (`{stem}_res{r}.zarr`, grid spacing following the resolution unless `datacube.target_resolution` is set). A single integer keeps the flat layout `{output}/{SAFE}/`. Processing at 20 m keeps the red-edge bands (B5–B7) at their native resolution, which is what NDCI and the `chl_re_*` algorithms use.
+`s2.s2_target_res` accepts one resolution (10, 20 or 60 m) or a list such as `[10, 20]`. With a list, ACOLITE runs once per resolution and each run writes to `{output}/res{r}/{SAFE}/`; `skip_existing` is checked per resolution, and the datacube step builds one Zarr per tile and resolution (see "L2W datacube" below). A single integer keeps the flat layout `{output}/{SAFE}/`. Processing at 20 m keeps the red-edge bands (B5–B7) at their native resolution, which is what NDCI and the `chl_re_*` algorithms use.
 
 `output_format.formats` chooses the L2W deliverables: `netcdf` (`*_L2W.nc`, required by the datacube) and/or `geotiff` (one `*_L2W_{parameter}.tif` per variable on the native UTM grid, readable by SNAP and QGIS). With `[geotiff]` only, ACOLITE deletes the L2W NetCDF after the export; `keep_l1r` / `keep_l2r` control the intermediate NetCDFs.
+
+#### L2W datacube
+
+With `datacube.enabled: true` the L2W scenes are stacked in time in **one Zarr store per Sentinel-2 tile and resolution**, named after `datacube.output_path`: `data/l2w_datacube.zarr` gives `data/l2w_datacube_21HVD_res20.zarr`, `data/l2w_datacube_21HWD_res20.zarr` and so on.
+
+- **Grid:** the native UTM grid of the whole tile, fixed when the store is created. Scenes (also those cropped by `limit` or by an SCL polygon) are placed on it without resampling, so the values are those of ACOLITE, and adding a scene never changes the coordinates of the others. Blocks without data take no disk space.
+- **Rejected scenes:** a scene of another tile, resolution or grid raises an error and the store is not modified.
+- **Time steps:** `time` is the acquisition date and time and `scene` the name of the L2W product, so two passes on one day are two steps. A scene already stored is skipped, or replaced with `overwrite_date: true`. A step interrupted while being written has an empty `scene` and is written again by the next run.
+- **Variables:** each scene fills the variables it has, and the others stay NaN in that step. S2A, S2B and S2C name some products after different wavelengths (`Rrs_443` / `Rrs_442`), so these are separate variables.
+- **Another CRS:** `target_crs` (and `target_resolution`, in its units) resamples every scene, by nearest neighbour, to one fixed grid.
+- **Summary:** the step reports added, already stored and failed scenes separately. Scenes marked as `error` in `scenes_index.csv` are left out.
+
+Datacubes built with AquaMatch 0.2.0 or earlier can still be read, but not extended: that version could drop the second tile of a date and misplace scenes with another extent, so build them again. From Python:
+
+```python
+from aquamatch.datacube import append_l2w_to_datacube
+
+append_l2w_to_datacube(
+    "data/acolite_output/res20/SCENE/S2A_MSI_2024_01_15_13_51_35_T21HWD_L2W.nc",
+    "data/l2w_datacube_21HWD_res20.zarr",
+)
+```
 
 ```
 data/acolite_output/
@@ -449,6 +480,18 @@ data/acolite_output/
 └── res20/
     └── ...
 ```
+
+#### Ancillary data
+
+With `radcor.ancillary_data: true`, ACOLITE downloads the ozone, water vapour and pressure of each scene date (GMAO MERRA-2), which needs NASA Earthdata credentials. If it cannot get them, ACOLITE goes on with its default values and still ends successfully. AquaMatch therefore checks before the batch that credentials exist, reads from each ACOLITE log the values actually used, and writes them to `scenes_index.csv`:
+
+| Column | Content |
+|--------|---------|
+| `ancillary_status` | `ok`, `partial` (some defaults), `default` (requested but not obtained), `not_requested` or `unknown` (no log) |
+| `ancillary_source` | Dataset read, e.g. `GMAO_MERRA2` (empty when ACOLITE does not log it, e.g. for files it already had) |
+| `uoz`, `uwv`, `pressure` | Values used (cm-atm, g/cm², hPa) |
+
+`radcor.ancillary_on_failure` chooses what to do with a scene that used defaults: `warn` (default) keeps it with a visible warning, and `error` marks it as failed, reprocesses it on the next run and stops before the batch when there are no credentials.
 
 Since 0.2.0 only settings keys that exist in ACOLITE are written (e.g. `atmospheric_correction_method`, `dsf_residual_glint_correction`, `dsf_min_tile_cover`, `l2w_mask_negative_rhow`). Older YAML keys that never reached ACOLITE (`dsf_path_reflectance`, `glint_threshold`, `glint_mask_rhos`, `l2w_mask_water_expr`, `output_rhos`, `export_geotiff`, `map_rgb_maxrange`) are accepted with a deprecation warning and ignored, `l2w_mask_negative_rhos` is renamed, and `l2w_export_geotiff: true` becomes `formats: [netcdf, geotiff]`.
 
@@ -499,7 +542,7 @@ download:
   # Download selection strategy. One of: best | same_day | previous | posterior | all
   # best: prefer same_day, fall back to previous then posterior (default)
   strategy: best
-  # Maximum scenes to download per field date (ignored for strategy: all)
+  # Maximum scenes to download per field date and tile (ignored for strategy: all)
   max_per_date: 1
   # Optional secondary cloud cover ceiling applied at download time
   max_cloud_cover: null
@@ -518,6 +561,20 @@ tiles:
   21HVD:
     limit: [-34.2, -56.8, -33.0, -55.1]
 ```
+
+### Audit reports
+
+With `audit.enabled: true`, the pipeline runs the [temporal opportunity analysis](#temporal-opportunity-cost-analysis) and the [download audit](#download-completeness-audit) after the download step, and saves them with the configuration and the versions that produced them:
+
+```yaml
+audit:
+  enabled: true
+  output_dir: data/audit
+  max_delta_days: null     # null = sentinel.time_delta
+  verify_checksum: false   # also verify the manifest checksums (reads every file)
+```
+
+`output_dir` receives `temporal_opportunity.csv` and `.png`, `downloads_audit.csv` (its `selected` column marks the scenes asked for by `download.strategy`, the only ones expected on disk), `run_config.yaml` and `run_info.json`. The reports also run when the catalog and download steps are disabled, over the files of a previous run.
 
 ### Dry-run 
 
@@ -604,7 +661,7 @@ print(df[["delta_days", "availability", "opportunity_cost", "mean_cloud_cover"]]
 7           7         100.0               0.0               7.0
 ```
 
-The returned DataFrame contains one row per tolerance value with columns `delta_days`, `n_dates`, `n_available`, `availability`, `opportunity_cost`, `mean_cloud_cover`, and `median_cloud_cover`. Pass `return_dataframe=False` if only the figure is needed.
+The returned DataFrame contains one row per tolerance value with columns `delta_days`, `n_dates`, `n_available`, `availability`, `opportunity_cost`, `mean_cloud_cover`, `median_cloud_cover`, `n_date_tiles` and `availability_date_tile`. The last two use the (field date, tile) pair as the unit: `availability` counts a date as available when any of its tiles has a scene, so `availability_date_tile` is the figure to use when a campaign spans several tiles. Pass `return_dataframe=False` if only the figure is needed.
 
 **What to consider when choosing a tolerance**
 The table frames a trade-off between temporal fidelity and spatial coverage:
@@ -658,16 +715,18 @@ By default `variables=None` extracts every real data variable in the file, `wind
 
 ### L2W pixel-value extraction from a datacube (multi-date)
 
-`extract_l2w_pixel_values` above is scoped to one L2W scene, so calling it once with a single file against a station table spanning many dates gives every row the same scene's value — not what you want for a real matchup analysis. `extract_datacube_pixel_values` is the multi-date counterpart: it reads a Zarr datacube built by `append_l2w_to_datacube` (Step 4's datacube option) and, for every row of `stations`, selects the pixel window at *that row's own* matched date — never a shared or fixed date.
+`extract_l2w_pixel_values` above is scoped to one L2W scene, so calling it once with a single file against a station table spanning many dates gives every row the same scene's value — not what you want for a real matchup analysis. `extract_datacube_pixel_values` is the multi-date counterpart: it reads one or more Zarr datacubes built by `append_l2w_to_datacube` (Step 4's datacube option, one per tile) and, for every row of `stations`, selects the pixel window at *that row's own* matched date — never a shared or fixed date.
 
 ```python
+from pathlib import Path
+
 from aquamatch.utils import extract_datacube_pixel_values
 import pandas as pd
 
 stations = pd.read_csv("data/monitoring_data/campaigns_unique_data.csv")
 
 result = extract_datacube_pixel_values(
-    datacube_path="data/data_cube/l2w_datacube.zarr",
+    datacube_path=sorted(Path("data").glob("l2w_datacube_*_res20.zarr")),
     stations=stations,
     variables=["chl_oc3"],
     time_tolerance_days=5,
@@ -676,7 +735,7 @@ result = extract_datacube_pixel_values(
 print(result[["date", "chl_oc3_mean", "chl_oc3_n_valid_px", "in_bounds", "matched_time_delta_days"]])
 ```
 
-Rows sharing the same matched date reuse a single load of that date's 2-D slice, so this is also more efficient than reopening one L2W file per station.
+Pass the datacubes of all the tiles at one resolution. A station with a tile in `s2_tile` only takes values from the datacube of that tile. When several time steps match (overlapping tiles, or two passes on one day), the closest in time is used, and among equals the one with most valid pixels.
 
 | Column | Type | Description |
 |--------|------|--------------|
@@ -685,18 +744,20 @@ Rows sharing the same matched date reuse a single load of that date's 2-D slice,
 | `in_bounds` | bool | `True` only when both spatially inside the cube's grid *and* a datacube date was found within `time_tolerance_days` |
 | `matched_time_delta_days` | float | Days between the row's date and the matched datacube date (`NaN` when unmatched) — a diagnostic for spotting silent date-matching mismatches |
 
-`time_tolerance_days` (default `0`) controls how close a datacube date must be to a station's date to count as a match — widen it if your campaign dates don't line up exactly with the scenes you processed into the cube. `datacube_crs` defaults to `"EPSG:4326"` (matching `append_l2w_to_datacube`'s own default); pass the actual `target_crs` you built the cube with if it differs.
+`time_tolerance_days` (default `0`) controls how close a datacube date must be to a station's date to count as a match — widen it if your campaign dates don't line up exactly with the scenes you processed into the cube. The CRS is read from the datacube; set `datacube_crs` only for datacubes of AquaMatch 0.2.0 or earlier built in a CRS other than EPSG:4326.
 
 ### Satellite-vs-in-situ scatter plot & correlation analysis
 
 Once you have satellite pixel values, `plot_satellite_vs_insitu` joins them against your in-situ measurements and produces a validation scatter plot with correlation statistics — this is the workflow the two functions above feed into. It filters a long/tidy campaigns CSV (e.g. `data/monitoring_data/campaigns_organized.csv`, one row per measured parameter per sample) to a single parameter, calls `extract_datacube_pixel_values` internally, and plots in-situ (x-axis, reference) against satellite (y-axis, retrieved) values with a 1:1 line.
 
 ```python
+from pathlib import Path
+
 from aquamatch.utils import plot_satellite_vs_insitu
 
 matched, stats = plot_satellite_vs_insitu(
     campaigns_csv="data/monitoring_data/campaigns_organized.csv",
-    datacube_path="data/data_cube/l2w_datacube.zarr",
+    datacube_path=sorted(Path("data").glob("l2w_datacube_*_res20.zarr")),
     output_figure="reports/satellite_vs_insitu_chl.png",
     time_tolerance_days=5,
 )
@@ -709,7 +770,7 @@ The default column names (`parametro_col="parametro"`, `value_col="organized_val
 ```python
 matched, stats = plot_satellite_vs_insitu(
     campaigns_csv="data/monitoring_data/campaigns_organized.csv",
-    datacube_path="data/data_cube/l2w_datacube.zarr",
+    datacube_path=sorted(Path("data").glob("l2w_datacube_*_res20.zarr")),
     output_figure="reports/satellite_vs_insitu_chl.png",
     value_col="valor_transformado",
     time_tolerance_days=5,
@@ -759,9 +820,11 @@ The returned DataFrame has one row per cataloged image:
 | `scene_id` | str | Sentinel-2 scene identifier |
 | `delta_days` | int | Days between the scene acquisition and the field date |
 | `cloud_cover` | float | Scene cloud cover (%) |
-| `safe_exists` | bool | Whether the SAFE folder is present under `output_dir` |
+| `safe_exists` | bool | Whether the SAFE folder is under `output_dir` and complete according to its `manifest.safe` |
+| `safe_issue` | str or None | `missing`, `empty` or `incomplete` when `safe_exists` is `False` |
 | `scl_exists` | bool or None | Whether the SCL GeoTIFF is present (`None` when `download_scl=False`) |
+| `scl_issue` | str or None | `missing` (not downloaded) or `unavailable` (the catalog has no SCL for the scene) |
 | `all_downloaded` | bool | Whether everything required for this scene is already on disk |
 | `bucket` | str or None | `same_day`, `previous`, or `posterior` (`None` for legacy flat-list catalogs with no bucket info) |
 
-Set `download_scl=False` if your workflow doesn't need SCL files — `scl_exists` and the `all_downloaded` check then depend only on the SAFE folder. Filter `df[~df["all_downloaded"]]` to get exactly the scenes still missing before deciding what to (re)download.
+Set `download_scl=False` if your workflow doesn't need SCL files — `scl_exists` and the `all_downloaded` check then depend only on the SAFE folder. Filter `df[~df["all_downloaded"]]` to get exactly the scenes still missing before deciding what to (re)download. File sizes are always checked; pass `verify_checksum=True` to also compare the checksums of the manifest, which reads every file.
